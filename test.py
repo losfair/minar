@@ -111,7 +111,7 @@ def claude():
             assert r_pstdin.returncode == 0, r_pstdin.stdout
             r_cliarg = subprocess.run([os.environ['MINAR_BIN'], 'call', 'post', 'disallowed'], stdin=subprocess.DEVNULL, capture_output=True, text=True)
             assert r_cliarg.returncode == 2 and 'body on stdin' in r_cliarg.stderr, (r_cliarg.returncode, r_cliarg.stderr)
-            r4 = emit('done', 'checked ' + 'x' * 100)
+            r4 = emit('done', 'checked')
             assert r4.returncode == 0, r4.stdout
             delta('internal monologue only'); use({'type': 'text', 'text': 'internal monologue only'}); fin(5); continue
         if 'NH_WITH_WORK' in t:
@@ -1389,14 +1389,12 @@ class T(unittest.TestCase):
                 ('handoff', None),
                 ('post', '{"raw":true}'),
                 ('post', 'line1\nline2'),
-                ('done', 'checked ' + 'x' * 100),
+                ('done', 'checked'),
             ])
-            # Posted replies go to stdout; ordinary assistant text is hidden; long done is clipped to 1 line
+            # Posted replies go to stdout; ordinary assistant text is hidden
             self.assertIn('{"raw":true}\nline1\nline2\n', r.stdout)
             self.assertNotIn('internal monologue only', r.stdout)
             self.assertNotIn('internal monologue only', r.stderr)
-            self.assertIn('[minar] done: checked ' + 'x' * 72, r.stderr)
-            self.assertNotIn('x' * 80, r.stderr)
         finally:
             b.close()
 

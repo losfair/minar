@@ -288,14 +288,6 @@ static void logj(json_t *o) {
     json_decref(o);
 }
 
-static void show_done(const char *s) {
-    if (!s || !*s) { note("done"); return; }
-    size_t n = strcspn(s, "\n");
-    int cut = s[n] != 0;
-    if (n > 80) { n = 80; while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--; cut = 1; }
-    note("done: %.*s%s", (int)n, s, cut ? (MB_CUR_MAX > 1 ? "…" : "...") : "");
-}
-
 static void show_tool(const char *name, const char *in) {
     char *ci = utf8_clean(in);
     size_t n = strcspn(ci, "\n");
@@ -694,7 +686,7 @@ static json_t *host_dispatch(json_t *req) {
     json_t *resp;
     if (eq(tool, "done")) {
         turn_ev = EV_DONE;
-        show_done(ctx_s);
+        note("done%s%s", ctx_s ? ": " : "", ctx_s ? ctx_s : "");
         resp = json_pack("{s:b,s:s}", "ok", 1, "tool", "done");
     } else if (eq(tool, "need_human")) {
         turn_ev = EV_NEED_HUMAN;
@@ -1718,7 +1710,6 @@ static void scan_transcript(const char *path, int show, char **label_out, char *
             if (!preview && show && tool) {
                 if (eq(tool, "post") && s && *s)
                     fprintf(stderr, "%s%s", s, s[strlen(s) - 1] == '\n' ? "" : "\n");
-                else if (eq(tool, "done")) show_done(s);
                 else note("%s%s%s", tool, s && *s ? ": " : "", s && *s ? s : "");
             }
         }
