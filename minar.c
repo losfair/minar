@@ -776,12 +776,12 @@ static json_t *read_msg(void) {
         if (rd_pop(&ch.rd, &l)) { if ((j = parse_line(l))) return j; continue; }
         int m = pselect_intr(1, in_turn && can_steer && !steer_eof && !intr_seen, -1);
         if (m < 0) return NULL;
-        if (m & 4) host_accept();
         if (m & 1) {
             int f = rd_feed(&ch.rd);
             if (f == 0) return rd_tail(&ch.rd, &l) ? parse_line(l) : NULL;
             continue;
         }
+        if (m & 4) host_accept();
         if (m & 2) poll_steer();
     }
 }
