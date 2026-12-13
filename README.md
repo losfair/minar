@@ -1,1 +1,54 @@
 # minar
+
+A minimal agent runtime in one C file. It drives `claude`, `codex` or `agy` as
+one resident child process per context window, gives the agent only `Bash` and
+`WebSearch` (no sandbox, no approvals), logs everything to a JSONL transcript,
+and when a window fills up it simply starts a fresh process whose first message
+points at that transcript.
+
+## Build
+
+Needs a C11 compiler and jansson (`apt install libjansson-dev`).
+
+    make                # embeds comment-stripped, compacted minar.c for `minar --source`
+    make test           # mock tests, plain and ASan/UBSan builds
+
+You can also compile `minar.c` directly without `make`:
+
+    cc -std=c11 -O2 -o minar minar.c -ljansson
+
+The agent CLIs are found on `PATH`. Your environment is passed through untouched
+(subscription logins, API keys, OpenRouter, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`...);
+minar only adds `DISABLE_AUTO_COMPACT=1`, `AGY_CLI_AUTO_COMPACT_OVERRIDE=1000000`
+and, as root, `IS_SANDBOX=1` when they are not already set.
+
+## Use
+
+    minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume ID] [-p PROMPT]
+    minar --source
+
+- `--source`: print the embedded comment-stripped, whitespace-compacted `minar.c`
+  so the agent can inspect its own runtime on demand via `Bash` (0 context cost otherwise).
+
+- No `--model`: each agent's default model.
+- `--handoff-at`: below 1 it is a fraction of the window the agent reports
+  (200000 if it reports none); 1 or more is an absolute token count. When the
+  last turn's context reaches it, the next message opens a new window.
+- `-p PROMPT`: one turn, then exit. Without it, a REPL:
+  - `/handoff [prompt]` — next message (or the prompt given) opens a new context window
+  - `/switch <driver> [model]` — same, on another agent
+  - `/status` — session, transcript, driver, ctx and limits
+  - `/quit` (or Ctrl-D)
+- Ctrl-C in a turn sends the agent's own cancel and keeps the process;
+  a second Ctrl-C sends it SIGTERM.
+
+## Files
+
+    ~/.minar/digest.md               global memory, injected into each new window (8 KB hint, cut at 16 KB)
+    ~/.minar/projects/<name>.md      per-project notes, only listed by name (hint over 24 KB)
+    ~/.minar/sessions/<id>.jsonl     transcript: {"t":"meta|user|tool|assistant", ...}
+
+minar never writes the memory files; the agent maintains them with `Bash`.
+A new window (handoff, `/switch`, `--resume`) gets no summary, only a pointer to
+the transcript, which the agent reads back with `tail`/`rg`/`python3`.
+Tool output over 32 KB is stored as its first and last 16 KB.

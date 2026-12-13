@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""Mock tests for minar: fake claude/codex/agy on a temporary PATH, temporary HOME.
+
+usage: python3 test.py [path/to/minar]   (or MINAR_BIN=./minar-asan python3 test.py)
+"""
+import json, os, signal, subprocess, sys, tempfile, time, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MINAR = os.path.abspath(sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith('-')
+                        else os.environ.get('MINAR_BIN', os.path.join(HERE, 'minar')))
+
+FAKE = r'''
+import json, os, re, signal, sys
+drv = os.path.basename(sys.argv[0])
+LOG, WIN = os.environ['FAKE_LOG'], int(os.environ.get('FAKE_WIN', '1000000'))
+
+def log(**k):
+    k.update(pid=os.getpid(), drv=drv)
+    with open(LOG, 'a') as f: f.write(json.dumps(k) + '\n')
+
+def term(*_):
+    log(ev='sigterm'); os._exit(143)
+signal.signal(signal.SIGTERM, term)
+log(ev='start', argv=sys.argv[1:], env={k: os.environ.get(k) for k in
+    ('DISABLE_AUTO_COMPACT', 'AGY_CLI_AUTO_COMPACT_OVERRIDE', 'MY_VAR')})
+
+def out(o):
+    sys.stdout.write(json.dumps(o) + '\n'); sys.stdout.flush()
+
+def inp():
+    l = sys.stdin.readline()
+    if not l: log(ev='eof'); sys.exit(0)
+    m = json.loads(l); log(ev='recv', msg=m); return m
+
+def hang():
+    log(ev='waiting')
+    while True: inp()
+
+def ctx_of(t):
+    m = re.search(r'CTX=(\d+)', t); return int(m.group(1)) if m else 100
+
+def claude():
+    while True:
+        m = inp()
+        if m.get('type') != 'user': continue
+        t = m['message']['content'][0]['text']; n = ctx_of(t)
+        def delta(s): out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': s}}})
+        def use(*blocks): out({'type': 'assistant', 'message': {'content': list(blocks), 'usage': {'input_tokens': n // 2, 'cache_creation_input_tokens': n // 4, 'cache_read_input_tokens': n - n // 2 - n // 4}}})
+        def res(id, c): out({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': id, 'content': c}]}})
+        if 'HANG' in t: delta('hanging'); hang()
+        if 'CRASH' in t: log(ev='crash'); os._exit(1)
+        if 'MULTI' in t:
+            use({'type': 'text', 'text': 'First.'}, {'type': 'tool_use', 'id': 't4', 'name': 'Bash', 'input': {'command': 'x'}})
+            res('t4', 'x-out'); use({'type': 'text', 'text': 'Second'})
+        if 'SLOW' in t:
+            delta('partial'); log(ev='waiting'); c = inp()
+            out({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': c['request_id']}})
+            out({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'terminal_reason': 'aborted_tools'}); continue
+        if 'PAR' in t:
+            use({'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {'command': 'echo one'}},
+                {'type': 'tool_use', 'id': 't2', 'name': 'WebSearch', 'input': {'query': 'q two'}})
+            res('t2', 'two-out'); res('t1', [{'type': 'text', 'text': 'one-out'}])
+        if 'BIG' in t:
+            use({'type': 'tool_use', 'id': 't3', 'name': 'Bash', 'input': {'command': 'big'}})
+            res('t3', 'A' * 20000 + 'B' * 20000)
+        delta('Hello '); delta('from claude')
+        use({'type': 'text', 'text': 'Hello from claude'})
+        mu = {'claude-x': {'contextWindow': WIN}, 'claude-small': {'contextWindow': 1000}} if WIN else {}
+        out({'type': 'result', 'subtype': 'success', 'is_error': False, 'usage': {'input_tokens': n * 7}, 'modelUsage': mu})
+
+def codex():
+    while True:
+        m = inp(); meth, mid = m.get('method'), m.get('id')
+        if meth == 'initialize': out({'id': mid, 'result': {'userAgent': 'fake'}})
+        elif meth == 'thread/start': out({'id': mid, 'result': {'thread': {'id': 'th-1'}}})
+        elif meth == 'turn/start':
+            t = m['params']['input'][0]['text']; n = ctx_of(t); turn = 'tu-%d' % mid
+            out({'id': mid, 'result': {'turn': {'id': turn}}})
+            out({'id': 900, 'method': 'item/commandExecution/requestApproval', 'params': {}}); inp()
+            def done(st): out({'method': 'turn/completed', 'params': {'turn': {'id': turn, 'status': st}}})
+            if 'HANG' in t: hang()
+            if 'SLOW' in t:
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'partial'}})
+                log(ev='waiting'); c = inp(); out({'id': c['id'], 'result': {}}); done('interrupted'); continue
+            if 'TOOL' in t or 'BIG' in t:
+                o = 'A' * 20000 + 'B' * 20000 if 'BIG' in t else 'file.txt\n'
+                out({'method': 'item/completed', 'params': {'item': {'type': 'commandExecution', 'command': 'ls', 'aggregatedOutput': o}}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'webSearch', 'query': 'weather'}}})
+            if 'MULTI' in t:
+                for x in ('First.', 'Second'): out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': x}}})
+            for d in ('Hello ', 'from codex'): out({'method': 'item/agentMessage/delta', 'params': {'delta': d}})
+            out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'Hello from codex'}}})
+            out({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {'last': {'inputTokens': n}, 'total': {'inputTokens': n * 5}, 'modelContextWindow': WIN or None}}})
+            done('completed')
+
+def agy():
+    while True:
+        m = inp(); meth, mid = m.get('method'), m.get('id')
+        def ok(r): out({'jsonrpc': '2.0', 'id': mid, 'result': r})
+        def upd(u): out({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's-1', 'update': u}})
+        if meth == 'initialize': ok({'protocolVersion': 1})
+        elif meth == 'session/new': ok({'sessionId': 's-1'})
+        elif meth == 'session/set_model': ok({})
+        elif meth == 'session/prompt':
+            t = m['params']['prompt'][0]['text']; n = ctx_of(t)
+            out({'jsonrpc': '2.0', 'id': 500, 'method': 'session/request_permission', 'params': {'options': [
+                {'optionId': 'rej', 'kind': 'reject_once'}, {'optionId': 'yes', 'kind': 'allow_once'}]}}); inp()
+            out({'jsonrpc': '2.0', 'id': 501, 'method': 'fs/read_text_file', 'params': {}}); inp()
+            if 'HANG' in t: hang()
+            if 'SLOW' in t:
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'partial'}})
+                log(ev='waiting'); inp(); ok({'stopReason': 'cancelled'}); continue
+            if 'TOOL' in t or 'BIG' in t:
+                o = 'A' * 20000 + 'B' * 20000 if 'BIG' in t else 'file.txt'
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'c1', 'status': 'in_progress'})
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'c1', 'status': 'completed', 'name': 'Bash',
+                     'rawInput': {'command': 'ls'}, 'rawOutput': {'output': o}})
+            if 'AGYNAMES' in t:
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'c2', 'status': 'completed', 'name': 'run_command',
+                     'rawInput': {'CommandLine': 'echo hi', 'WaitMsBeforeAsync': 500}, 'rawOutput': {'output': 'hi\n'}})
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'c3', 'status': 'failed', 'name': 'search_web',
+                     'rawInput': {'query': 'minar'}, 'rawOutput': 'no results'})
+            for d in ('Hello ', 'from agy'):
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': d}})
+            upd({'sessionUpdate': 'usage_update', 'used': n, 'size': WIN})
+            ok({'stopReason': 'end_turn', 'usage': {'totalTokens': n * 9}})
+
+{'claude': claude, 'codex': codex, 'agy': agy}[drv]()
+'''
+
+
+class Box:
+    """Temporary HOME + PATH with fake agents, and helpers to run minar."""
+
+    def __init__(self, **env):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.home, bindir, self.log = os.path.join(d, 'home'), os.path.join(d, 'bin'), os.path.join(d, 'fake.log')
+        self.cwd = os.path.join(d, 'work')
+        for p in (self.home, bindir, self.cwd): os.makedirs(p)
+        fake = os.path.join(bindir, 'fake.py')
+        with open(fake, 'w') as f: f.write('#!' + sys.executable + '\n' + FAKE)
+        os.chmod(fake, 0o755)
+        for n in ('claude', 'codex', 'agy'): os.symlink(fake, os.path.join(bindir, n))
+        self.env = dict(os.environ, HOME=self.home, PATH=bindir + ':/usr/bin:/bin', FAKE_LOG=self.log, MY_VAR='kept')
+        for k in ('DISABLE_AUTO_COMPACT', 'AGY_CLI_AUTO_COMPACT_OVERRIDE'): self.env.pop(k, None)
+        self.env.update(env)
+        self.minar = os.path.join(self.home, '.minar')
+
+    def close(self): self.tmp.cleanup()
+
+    def run(self, *args, stdin=''):
+        p = subprocess.run([MINAR, *args], input=stdin, capture_output=True, text=True, env=self.env,
+                           cwd=self.cwd, timeout=60)
+        assert_clean(p.stderr)
+        return p
+
+    def popen(self, *args):
+        return subprocess.Popen([MINAR, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=self.env, cwd=self.cwd)
+
+    def events(self, **match):
+        if not os.path.exists(self.log): return []
+        with open(self.log) as f: evs = [json.loads(l) for l in f]
+        return [e for e in evs if all(e.get(k) == v for k, v in match.items())]
+
+    def wait_ev(self, n=1, timeout=20, **match):
+        end = time.time() + timeout
+        while time.time() < end:
+            if len(self.events(**match)) >= n: return
+            time.sleep(0.02)
+        raise AssertionError('timeout waiting for %r' % match)
+
+    def starts(self): return self.events(ev='start')
+
+    def prompts(self, pid=None):
+        """User-turn texts each fake process received, in order."""
+        res = []
+        for e in self.events(ev='recv'):
+            m = e['msg']
+            if pid and e['pid'] != pid: continue
+            if m.get('type') == 'user': res.append(m['message']['content'][0]['text'])
+            elif m.get('method') == 'turn/start': res.append(m['params']['input'][0]['text'])
+            elif m.get('method') == 'session/prompt': res.append(m['params']['prompt'][0]['text'])
+        return res
+
+    def sessions(self):
+        d = os.path.join(self.minar, 'sessions')
+        return sorted(os.listdir(d))
+
+    def records(self, sid=None):
+        name = sid + '.jsonl' if sid else self.sessions()[0]
+        with open(os.path.join(self.minar, 'sessions', name)) as f: return [json.loads(l) for l in f]
+
+
+def assert_clean(stderr):
+    for bad in ('AddressSanitizer', 'LeakSanitizer', 'runtime error:'):
+        assert bad not in stderr, stderr
+
+
+def memory_of(prompt):
+    a = prompt.index('">\n') + 3
+    return prompt[a:prompt.index('</memory>')]
+
+
+class T(unittest.TestCase):
+    def setUp(self): self.b = Box()
+    def tearDown(self): self.b.close()
+
+    def repl(self, lines, *args, b=None):
+        p = (b or self.b).run(*args, stdin=''.join(l + '\n' for l in lines))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p
+
+    # --- three drivers, resident multi-turn protocol ---
+
+    def test_claude_protocol(self):
+        p = self.repl(['PAR', 'BIG CTX=5000', '/status', '/quit'])
+        b = self.b
+        self.assertEqual(len(b.starts()), 1)
+        st = b.starts()[0]
+        for a in ('-p', '--input-format', 'stream-json', '--include-partial-messages', '--dangerously-skip-permissions',
+                  '--strict-mcp-config', '--disable-slash-commands', '--no-chrome'):
+            self.assertIn(a, st['argv'])
+        self.assertEqual(st['argv'][st['argv'].index('--tools') + 1], 'Bash,WebSearch')
+        self.assertEqual(st['argv'][st['argv'].index('--setting-sources') + 1], '')
+        self.assertNotIn('--model', st['argv'])
+        self.assertEqual(st['env'], {'DISABLE_AUTO_COMPACT': '1', 'AGY_CLI_AUTO_COMPACT_OVERRIDE': '1000000', 'MY_VAR': 'kept'})
+        pr = b.prompts()
+        self.assertTrue(pr[0].startswith('[minar] Session ') and pr[0].endswith('---\nPAR'), pr[0])
+        self.assertEqual(pr[1], 'BIG CTX=5000')
+        self.assertEqual(p.stdout.count('Hello from claude'), 2, p.stdout)   # streamed once, not repeated
+        self.assertIn('ctx 5000 handoff at 750000 window 1000000', p.stdout)
+        r = b.records()
+        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'assistant', 'user', 'tool', 'assistant'])
+        self.assertEqual(r[0]['driver'], 'claude'); self.assertIsNone(r[0]['model']); self.assertEqual(r[0]['cwd'], b.cwd)
+        self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('WebSearch', 'q two', 'two-out'))
+        self.assertEqual((r[3]['name'], r[3]['in'], r[3]['out']), ('Bash', 'echo one', 'one-out'))
+        self.assertEqual((r[4]['text'], r[4]['ctx']), ('Hello from claude', 100))
+        big = r[6]['out']
+        self.assertEqual(big, 'A' * 16384 + '\n...[omitted 7232 bytes]...\n' + 'B' * 16384)
+        self.assertEqual(r[7]['ctx'], 5000)
+        self.assertEqual(len(b.events(ev='eof')), 1)    # /quit closed stdin
+
+    def test_env_override_kept(self):
+        b = Box(DISABLE_AUTO_COMPACT='0', AGY_CLI_AUTO_COMPACT_OVERRIDE='5')
+        try:
+            b.run('-p', 'hi')
+            self.assertEqual(b.starts()[0]['env']['DISABLE_AUTO_COMPACT'], '0')
+            self.assertEqual(b.starts()[0]['env']['AGY_CLI_AUTO_COMPACT_OVERRIDE'], '5')
+        finally: b.close()
+
+    def test_codex_protocol(self):
+        p = self.repl(['TOOL', 'BIG CTX=777', '/status', '/quit'], '--driver', 'codex')
+        b = self.b
+        st = b.starts()
+        self.assertEqual(len(st), 1)
+        self.assertEqual(st[0]['argv'][:3], ['app-server', '--listen', 'stdio://'])
+        for f in ('apps', 'plugins', 'browser_use', 'computer_use', 'image_generation', 'view_image', 'goals',
+                  'multi_agent', 'sleep_tool', 'tool_suggest'):
+            self.assertIn(f, st[0]['argv'])
+        msgs = [e['msg'] for e in b.events(ev='recv')]
+        self.assertEqual([m.get('method') for m in msgs[:3]], ['initialize', 'initialized', 'thread/start'])
+        self.assertNotIn('jsonrpc', msgs[0])
+        ts = msgs[2]['params']
+        self.assertEqual((ts['approvalPolicy'], ts['sandbox'], ts['config'], ts['cwd']),
+                         ('never', 'danger-full-access', {'web_search': 'live'}, b.cwd))
+        self.assertNotIn('model', ts)
+        rev = [m for m in msgs if m.get('id') == 900]
+        self.assertEqual(len(rev), 2)
+        self.assertTrue(all(m['error']['code'] == -32601 and 'method' not in m for m in rev))
+        self.assertTrue(all(m['params']['threadId'] == 'th-1' for m in msgs if m.get('method') == 'turn/start'))
+        self.assertEqual(p.stdout.count('Hello from codex'), 2, p.stdout)
+        self.assertIn('ctx 777 handoff at 750000 window 1000000', p.stdout)
+        r = b.records()
+        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'assistant', 'user', 'tool', 'tool', 'assistant'])
+        self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('Bash', 'ls', 'file.txt\n'))
+        self.assertEqual((r[3]['name'], r[3]['in']), ('WebSearch', 'weather'))
+        self.assertEqual(len(r[6]['out']), 32768 + len('\n...[omitted 7232 bytes]...\n'))
+        self.assertEqual((r[4]['text'], r[4]['ctx'], r[8]['ctx']), ('Hello from codex', 100, 777))
+
+    def test_codex_model(self):
+        self.b.run('--driver', 'codex', '--model', 'gpt-x', '-p', 'hi')
+        ts = [e['msg'] for e in self.b.events(ev='recv') if e['msg'].get('method') == 'thread/start'][0]
+        self.assertEqual(ts['params']['model'], 'gpt-x')
+
+    def test_agy_protocol(self):
+        p = self.repl(['TOOL', 'BIG CTX=4242', '/status', '/quit'], '--driver', 'agy', '--model', 'gem-9')
+        b = self.b
+        self.assertEqual(len(b.starts()), 1)
+        self.assertEqual(b.starts()[0]['argv'], ['acp', '--dangerously-skip-permissions', '--disable-telemetry'])
+        msgs = [e['msg'] for e in b.events(ev='recv')]
+        self.assertTrue(all(m.get('jsonrpc') == '2.0' for m in msgs))
+        self.assertEqual([m.get('method') for m in msgs[:3]], ['initialize', 'session/new', 'session/set_model'])
+        self.assertEqual(msgs[0]['params']['protocolVersion'], 1)
+        self.assertEqual(msgs[1]['params'], {'cwd': b.cwd, 'mcpServers': []})
+        self.assertEqual(msgs[2]['params'], {'sessionId': 's-1', 'modelId': 'gem-9'})
+        perm = [m for m in msgs if m.get('id') == 500]
+        self.assertEqual([m['result']['outcome'] for m in perm], [{'outcome': 'selected', 'optionId': 'yes'}] * 2)
+        other = [m for m in msgs if m.get('id') == 501]
+        self.assertTrue(len(other) == 2 and all(m['error']['code'] == -32601 for m in other))
+        self.assertEqual(p.stdout.count('Hello from agy'), 2, p.stdout)
+        self.assertIn('ctx 4242 handoff at 750000 window 1000000', p.stdout)
+        r = b.records()
+        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'assistant', 'user', 'tool', 'assistant'])
+        self.assertEqual(r[0]['model'], 'gem-9')
+        self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('Bash', 'ls', 'file.txt'))
+        self.assertIn('[omitted 7232 bytes]', r[5]['out'])
+        self.assertEqual((r[3]['text'], r[6]['ctx']), ('Hello from agy', 4242))
+
+    def test_agy_no_model(self):
+        self.b.run('--driver', 'agy', '-p', 'hi')
+        self.assertNotIn('session/set_model', [e['msg'].get('method') for e in self.b.events(ev='recv')])
+
+    def test_text_blocks_joined_by_newline(self):
+        for d in ('claude', 'codex'):
+            b = Box()
+            try:
+                p = b.run('--driver', d, '-p', 'MULTI')
+                self.assertEqual(p.returncode, 0, p.stderr)
+                a = [r for r in b.records() if r['t'] == 'assistant'][0]
+                self.assertEqual(a['text'], 'First.\nSecond\nHello from ' + d)
+            finally: b.close()
+
+    def test_agy_tool_names(self):
+        self.b.run('--driver', 'agy', '-p', 'AGYNAMES')
+        tools = [(r['name'], r['in'], r['out']) for r in self.b.records() if r['t'] == 'tool']
+        self.assertEqual(tools, [('Bash', 'echo hi', 'hi\n'), ('WebSearch', 'minar', 'no results')])
+
+    def test_failed_turn_without_text(self):
+        p = self.b.run('-p', 'CRASH')
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('claude exited', p.stderr)
+        self.assertEqual([r['t'] for r in self.b.records()], ['meta', 'user'])
+
+    # --- automatic handoff (pure pointer) ---
+
+    def check_handoff(self, b, first_n, sid):
+        st = b.starts()
+        self.assertEqual(len(st), 2)
+        p1, p2 = st[0]['pid'], st[1]['pid']
+        self.assertEqual(len(b.prompts(p1)), first_n)
+        self.assertTrue(b.events(ev='eof', pid=p1), 'old process not closed')
+        new = b.prompts(p2)[0]
+        path = os.path.join(b.minar, 'sessions', sid + '.jsonl')
+        self.assertTrue(new.startswith('[minar] New context window for session %s. Earlier transcript: %s ' % (sid, path)), new)
+        self.assertNotIn('summar', new.lower())
+
+    def test_handoff_ratio_all_drivers(self):
+        for d in ('claude', 'codex', 'agy'):
+            b = Box(FAKE_WIN='1000')
+            try:
+                p = self.repl(['CTX=749', 'CTX=750', 'next'], '--driver', d, '--handoff-at', '0.75', b=b)
+                self.check_handoff(b, 2, b.sessions()[0][:-6])
+                self.assertIn('ctx 750 >= 750', p.stderr)
+            finally: b.close()
+
+    def test_handoff_absolute(self):
+        b = Box(FAKE_WIN='1000000')
+        try:
+            self.repl(['CTX=999', 'CTX=1000', 'next'], '--handoff-at', '1000', b=b)
+            self.check_handoff(b, 2, b.sessions()[0][:-6])
+        finally: b.close()
+
+    def test_handoff_at_one_is_absolute(self):
+        b = Box(FAKE_WIN='1000000')
+        try:
+            p = self.repl(['CTX=0', 'CTX=1', 'next'], '--driver', 'codex', '--handoff-at', '1', b=b)
+            self.check_handoff(b, 2, b.sessions()[0][:-6])
+            self.assertIn('ctx 1 >= 1', p.stderr)
+        finally: b.close()
+
+    def test_handoff_window_fallback(self):
+        b = Box(FAKE_WIN='0')     # no window reported: 200000 * 0.75
+        try:
+            p = self.repl(['CTX=149999', 'CTX=150000', 'next'], b=b)
+            self.check_handoff(b, 2, b.sessions()[0][:-6])
+            self.assertIn('ctx 150000 >= 150000', p.stderr)
+        finally: b.close()
+
+    # --- REPL commands, -p, --resume ---
+
+    def test_handoff_switch_status_quit(self):
+        p = self.repl(['a', '/handoff', 'b', '/switch codex m1', 'c', '/status', '/quit', 'NOT_SENT'])
+        b = self.b
+        st = b.starts()
+        self.assertEqual([s['drv'] for s in st], ['claude', 'claude', 'codex'])
+        sid = b.sessions()[0][:-6]
+        self.assertTrue(b.prompts(st[0]['pid'])[0].startswith('[minar] Session %s.' % sid))
+        for s, want in ((st[1], 'b'), (st[2], 'c')):
+            pr = b.prompts(s['pid'])
+            self.assertEqual(len(pr), 1)
+            self.assertTrue(pr[0].startswith('[minar] New context window for session ' + sid) and pr[0].endswith('---\n' + want))
+        self.assertEqual(len(b.events(ev='eof')), 3)
+        self.assertIn('driver codex model m1', p.stdout)
+        self.assertIn('session ' + sid, p.stdout)
+        meta = [r for r in b.records() if r['t'] == 'meta']
+        self.assertEqual([(m['driver'], m['model']) for m in meta], [('claude', None), ('claude', None), ('codex', 'm1')])
+        self.assertNotIn('NOT_SENT', ''.join(b.prompts()))
+
+    def test_handoff_with_prompt(self):
+        self.repl(['a', '/handoff   b now', '/quit'])
+        st = self.b.starts()
+        self.assertEqual(len(st), 2)
+        self.assertTrue(self.b.events(ev='eof', pid=st[0]['pid']))
+        pr = self.b.prompts(st[1]['pid'])
+        self.assertTrue(len(pr) == 1 and pr[0].startswith('[minar] New context window') and pr[0].endswith('---\nb now'))
+
+    def test_resume_after_torn_line(self):
+        b = self.b
+        b.run('-p', 'hello')
+        sid = b.sessions()[0][:-6]
+        path = os.path.join(b.minar, 'sessions', sid + '.jsonl')
+        with open(path, 'a') as f: f.write('{"t":"us')        # crash mid-write
+        self.assertEqual(b.run('--resume', sid, '-p', 'again').returncode, 0)
+        with open(path) as f: lines = f.read().split('\n')
+        self.assertEqual(lines[3], '{"t":"us')
+        self.assertEqual([json.loads(l)['t'] for l in lines[4:] if l], ['meta', 'user', 'assistant'])
+
+    def test_print_and_resume(self):
+        b = self.b
+        p = b.run('-p', 'hello')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, 'Hello from claude\n')
+        sid = b.sessions()[0][:-6]
+        self.assertIn(sid, p.stderr)
+        self.assertEqual(b.events(ev='eof')[0]['pid'], b.starts()[0]['pid'])
+        p = b.run('--resume', sid, '--driver', 'agy', '-p', 'again')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(b.sessions(), [sid + '.jsonl'])
+        last = b.prompts(b.starts()[1]['pid'])[0]
+        self.assertTrue(last.startswith('[minar] New context window for session ' + sid) and last.endswith('---\nagain'))
+        self.assertEqual([r['t'] for r in b.records()], ['meta', 'user', 'assistant'] * 2)
+        self.assertEqual(b.run('--resume', 'nope', '-p', 'x').returncode, 1)
+
+    def test_missing_binary(self):
+        b = self.b
+        b.env['PATH'] = '/nonexistent'
+        p = b.run('--driver', 'codex', '-p', 'x')
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('failed to start codex', p.stderr)
+
+    # --- digest.md and projects/ ---
+
+    def first_prompt(self, digest=None):
+        if digest is not None:
+            with open(os.path.join(self.b.home, '.minar', 'digest.md'), 'wb') as f: f.write(digest)
+        os.makedirs(os.path.join(self.b.home, '.minar'), exist_ok=True)
+        self.b.run('-p', 'go')
+        return self.b.prompts()[-1]
+
+    def test_digest_small(self):
+        os.makedirs(self.b.minar)
+        pr = self.first_prompt(b'# rules\nbe brief\n')
+        self.assertIn('<memory path="%s/digest.md">\n# rules\nbe brief\n</memory>\n---\ngo' % self.b.minar, pr)
+        self.assertNotIn('condense', pr)
+
+    def test_digest_empty_absent(self):
+        pr = self.first_prompt()
+        self.assertNotIn('<memory', pr)
+        self.assertNotIn('Project notes', pr)
+
+    def test_digest_9k(self):
+        os.makedirs(self.b.minar)
+        body = (b'x' * 99 + b'\n') * 90
+        pr = self.first_prompt(body)
+        self.assertEqual(memory_of(pr), body.decode())
+        self.assertIn('digest.md is 9000 bytes; condense it to <= 8 KB', pr)
+
+    def test_digest_20k_utf8(self):
+        os.makedirs(self.b.minar)
+        body = '中文' * 3500          # 21000 bytes, no newline: cut on a UTF-8 boundary
+        pr = self.first_prompt(body.encode())
+        m = memory_of(pr).rstrip('\n')
+        self.assertTrue(body.startswith(m))
+        self.assertLessEqual(len(m.encode()), 16384)
+        self.assertGreater(len(m.encode()), 16384 - 4)
+        self.assertIn('is 21000 bytes, truncated at 16 KB', pr)
+
+    def test_digest_20k_lines(self):
+        os.makedirs(self.b.minar)
+        body = ''.join('line %04d %s\n' % (i, 'é' * 40) for i in range(250))
+        pr = self.first_prompt(body.encode())
+        m = memory_of(pr)
+        self.assertTrue(body.startswith(m) and m.endswith('\n'))
+        self.assertLessEqual(len(m.encode()), 16384)
+
+    def test_projects(self):
+        pd = os.path.join(self.b.minar, 'projects')
+        os.makedirs(pd)
+        for n, size in (('b.md', 25 * 1024), ('a.md', 10), ('notes.txt', 5)):
+            with open(os.path.join(pd, n), 'w') as f: f.write('x' * size)
+        pr = self.first_prompt()
+        self.assertIn('\nProject notes (~/.minar/projects/): a.md, b.md (over 24 KB, condense)\n---\ngo', pr)
+        self.assertNotIn('x' * 10, pr)
+
+    # --- two-stage Ctrl-C ---
+
+    def test_ctrl_c_cancel_reuses_process(self):
+        cancel = {'claude': lambda m: m.get('type') == 'control_request' and m['request']['subtype'] == 'interrupt',
+                  'codex': lambda m: m.get('method') == 'turn/interrupt' and m['params'] == {'threadId': 'th-1', 'turnId': 'tu-3'},
+                  'agy': lambda m: m.get('method') == 'session/cancel' and m['params'] == {'sessionId': 's-1'}}
+        for d in ('claude', 'codex', 'agy'):
+            b = Box()
+            try:
+                proc = b.popen('--driver', d)
+                proc.stdin.write('SLOW\n'); proc.stdin.flush()
+                b.wait_ev(ev='waiting')
+                proc.send_signal(signal.SIGINT)
+                proc.stdin.write('after\n/quit\n'); proc.stdin.flush()
+                out, err = proc.communicate(timeout=30)
+                assert_clean(err)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertEqual(len(b.starts()), 1, d)
+                self.assertTrue(any(cancel[d](e['msg']) for e in b.events(ev='recv')), d)
+                self.assertEqual(b.prompts()[1], 'after')
+                self.assertIn('partial', out)
+                self.assertIn('Hello from ' + d, out)
+                self.assertFalse(b.events(ev='sigterm'))
+            finally: b.close()
+
+    def test_ctrl_c_twice_sigterm(self):
+        for d in ('claude', 'codex', 'agy'):
+            b = Box()
+            try:
+                proc = b.popen('--driver', d)
+                proc.stdin.write('HANG\n'); proc.stdin.flush()
+                b.wait_ev(ev='waiting')
+                n = len(b.events(ev='recv'))
+                proc.send_signal(signal.SIGINT)
+                b.wait_ev(n + 1, ev='recv')                  # cancel frame arrived, agent ignores it
+                proc.send_signal(signal.SIGINT)
+                b.wait_ev(ev='sigterm')
+                proc.stdin.write('after\n/quit\n'); proc.stdin.flush()
+                out, err = proc.communicate(timeout=30)
+                assert_clean(err)
+                self.assertEqual(proc.returncode, 0, err)
+                st = b.starts()
+                self.assertEqual(len(st), 2, d)
+                self.assertEqual(b.events(ev='sigterm')[0]['pid'], st[0]['pid'])
+                self.assertTrue(b.prompts(st[1]['pid'])[0].startswith('[minar] New context window'))
+                self.assertIn('Hello from ' + d, out)
+            finally: b.close()
+
+    def test_ctrl_c_at_prompt(self):
+        b = self.b
+        proc = b.popen()
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGINT)
+        time.sleep(0.1)
+        proc.stdin.write('hi\n/quit\n'); proc.stdin.flush()
+        out, err = proc.communicate(timeout=30)
+        assert_clean(err)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn('Hello from claude', out)
+
+    def test_source_flag(self):
+        import shutil
+        # Copy binary to an isolated temp dir without minar.c to prove source is embedded
+        td = tempfile.mkdtemp(prefix='minar-src-')
+        try:
+            copied = os.path.join(td, 'minar-copy')
+            shutil.copy2(MINAR, copied)
+            r = subprocess.run([copied, '--source'], cwd=td, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'minar.c')) as f:
+                raw = f.read()
+            self.assertGreater(len(r.stdout), 5000)
+            self.assertLess(len(r.stdout), len(raw))
+            self.assertNotIn('/* minar:', r.stdout)
+            self.assertIn('handoff_at', r.stdout)
+            self.assertIn('digest_path', r.stdout)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+        # Also verify opening header tells the agent about --source
+        r2 = self.b.run('-p', 'hi')
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn('--source', self.b.prompts()[0])
+
+
+if __name__ == '__main__':
+    print('minar binary:', MINAR)
+    unittest.main(verbosity=2)
