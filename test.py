@@ -778,14 +778,11 @@ class T(unittest.TestCase):
         self.assertTrue(body.startswith(m) and m.endswith('\n'))
         self.assertLessEqual(len(m.encode()), 16384)
 
-    def test_projects(self):
-        pd = os.path.join(self.b.minar, 'projects')
-        os.makedirs(pd)
-        for n, size in (('b.md', 25 * 1024), ('a.md', 10), ('notes.txt', 5)):
-            with open(os.path.join(pd, n), 'w') as f: f.write('x' * size)
+    def test_memory_and_skills_prompt(self):
+        # Bitter Lesson: opening points at projects/skills directories without scanning or reading them
         pr = self.first_prompt()
-        self.assertIn('\nProjects (~/.minar/projects/): a.md, b.md (>24 KB)\n---\ngo', pr)
-        self.assertNotIn('x' * 10, pr)
+        self.assertIn('~/.minar/projects/<name>.md', pr)
+        self.assertIn('./.agents/skills/*/SKILL.md (overrides ~/.minar/skills/*/SKILL.md)', pr)
 
     # --- two-stage Ctrl-C ---
 
@@ -984,34 +981,12 @@ class T(unittest.TestCase):
             'tokens input 3050 cached 1800 output 68',
         ], tok_lines)
 
-    def test_skills_discovery_override(self):
-        # Bitter Lesson skills: list SKILL.md paths only (project-local overrides global), no YAML parsing or /skill expansion
-        g_dep = os.path.join(self.b.home, '.minar', 'skills', 'deploy')
-        g_big = os.path.join(self.b.home, '.minar', 'skills', 'huge')
-        l_dep = os.path.join(self.b.cwd, '.agents', 'skills', 'deploy')
-        l_rev = os.path.join(self.b.cwd, '.agents', 'skills', 'review')
-        for d in (g_dep, g_big, l_dep, l_rev): os.makedirs(d, exist_ok=True)
-        with open(os.path.join(g_dep, 'SKILL.md'), 'w') as f: f.write('GLOBAL_BODY\n')
-        with open(os.path.join(l_dep, 'SKILL.md'), 'w') as f: f.write('LOCAL_BODY\n')
-        with open(os.path.join(l_rev, 'SKILL.md'), 'w') as f: f.write('REVIEW_BODY\n')
-        with open(os.path.join(g_big, 'SKILL.md'), 'w') as f: f.write(('x' * 26000) + '\n')
-
+    def test_unknown_skill_slash_rejected(self):
         r = self.b.run(stdin='/deploy\nuse deploy skill\n/quit\n')
         assert_clean(r.stderr)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('unknown command: /deploy', r.stderr)
-        ps = self.b.prompts()
-        self.assertEqual(len(ps), 1)
-        p0 = ps[0]
-        want = ('Skills (read SKILL.md via Bash): '
-                f'deploy ({os.path.join(l_dep, "SKILL.md")}), '
-                f'huge ({os.path.join(g_big, "SKILL.md")}, >24 KB), '
-                f'review ({os.path.join(l_rev, "SKILL.md")})\n')
-        self.assertIn(want, p0)
-        self.assertNotIn('GLOBAL_BODY', p0)
-        self.assertNotIn('LOCAL_BODY', p0)
-        self.assertNotIn('REVIEW_BODY', p0)
-        self.assertTrue(p0.endswith('---\nuse deploy skill'), p0[-80:])
+        self.assertEqual(len(self.b.prompts()), 1)
 
     def test_reasoning_summary_all_drivers(self):
         cases = [

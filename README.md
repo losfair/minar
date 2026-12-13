@@ -89,8 +89,8 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 ## Files
 
     ~/.minar/digest.md               global memory, injected into each new window (8 KB hint, cut at 16 KB)
-    ~/.minar/projects/<name>.md      per-project notes, only listed by name (hint over 24 KB)
-    ~/.minar/skills/<name>/SKILL.md  global Agent Skills (listed by path on open; project-local .agents/skills/<name>/SKILL.md overrides; agent reads via Bash)
+    ~/.minar/projects/<name>.md      per-project notes (agent checks/reads on demand via Bash)
+    ~/.minar/skills/<name>/SKILL.md  global Agent Skills (./.agents/skills/*/SKILL.md overrides; agent checks/reads via Bash)
     ~/.minar/sessions/<id>.jsonl     transcript: {"t":"meta|user|tool|assistant|host|title", ...}
     ~/.minar/history                 interactive REPL line history (libedit)
 

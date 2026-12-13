@@ -34,7 +34,6 @@
 #define SLOTS 32           /* claude: pending parallel tool_use */
 #define DIGEST_SOFT 8192
 #define DIGEST_HARD 16384
-#define PROJECT_SOFT 24576
 #define WIN_FALLBACK 200000
 #ifndef MINAR_VERSION
 #define MINAR_VERSION "dev"
@@ -195,7 +194,7 @@ static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
 static int last_exit, turn_tools, host_fd = -1, lock_fd = -1, turn_ev, want_handoff;
 static int title_manual, title_changes, title_turn, user_turns;
-static char *sess_id, *sess_path, *sess_title, *digest_path, *proj_dir, *skills_dir, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
+static char *sess_id, *sess_path, *sess_title, *digest_path, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
 #ifdef MINAR_HAS_SOURCE
 static const unsigned char minar_src[] = {
 #include "minar_source.inc"
@@ -340,68 +339,10 @@ static char *slurp(const char *path, size_t *len) {
     return b.p;
 }
 
-static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
-
-static void list_skills(const char *dir, char ***v, size_t *n) {
-    DIR *d = opendir(dir);
-    struct dirent *e;
-    while (d && (e = readdir(d))) {
-        if (e->d_name[0] == '.') continue;
-        Buf p = {0};
-        buf_fmt(&p, "%s%s/SKILL.md", dir, e->d_name);
-        struct stat st;
-        if (stat(p.p, &st) || !S_ISREG(st.st_mode)) { free(p.p); continue; }
-        size_t nl = strlen(e->d_name), dup = 0;
-        for (size_t i = 0; i < *n; i++)
-            if (!strncmp((*v)[i], e->d_name, nl) && (*v)[i][nl] == ' ') { dup = 1; break; }
-        if (!dup) {
-            Buf item = {0};
-            buf_fmt(&item, "%s (%s%s)", e->d_name, p.p, st.st_size > PROJECT_SOFT ? ", >24 KB" : "");
-            *v = realloc(*v, (*n + 1) * sizeof **v);
-            (*v)[(*n)++] = item.p;
-        }
-        free(p.p);
-    }
-    if (d) closedir(d);
-}
-
 /* Pointer header prepended to the first user message of a context window. */
 static char *opening(const char *msg) {
-    Buf proj = {0}, skb = {0}, mem = {0}, o = {0};
-    char **names = NULL, **sk = NULL;
-    size_t cnt = 0, skn = 0, len = 0, i;
-    DIR *d = opendir(proj_dir);
-    struct dirent *e;
-    while (d && (e = readdir(d))) {
-        size_t n = strlen(e->d_name);
-        if (n <= 3 || strcmp(e->d_name + n - 3, ".md")) continue;
-        names = realloc(names, (cnt + 1) * sizeof *names);
-        names[cnt++] = strdup(e->d_name);
-    }
-    if (d) closedir(d);
-    if (cnt) qsort(names, cnt, sizeof *names, cmpstr);
-    for (i = 0; i < cnt; i++) {
-        char *p = cat(proj_dir, names[i]);
-        struct stat st;
-        buf_fmt(&proj, "%s%s%s", i ? ", " : "Projects (~/.minar/projects/): ", names[i],
-                !stat(p, &st) && st.st_size > PROJECT_SOFT ? " (>24 KB)" : "");
-        free(p), free(names[i]);
-    }
-    if (cnt) buf_add(&proj, "\n", 1);
-    free(names);
-
-    char *local = cat(cwd, "/.agents/skills/");
-    list_skills(local, &sk, &skn);   /* project-local overrides global on name collision */
-    list_skills(skills_dir, &sk, &skn);
-    free(local);
-    if (skn) qsort(sk, skn, sizeof *sk, cmpstr);
-    for (i = 0; i < skn; i++) {
-        buf_fmt(&skb, "%s%s", i ? ", " : "Skills (read SKILL.md via Bash): ", sk[i]);
-        free(sk[i]);
-    }
-    if (skn) buf_add(&skb, "\n", 1);
-    free(sk);
-
+    Buf mem = {0}, o = {0};
+    size_t len = 0;
     char *dg = slurp(digest_path, &len);
     if (dg && len) {
         size_t n = len, k;
@@ -424,11 +365,12 @@ static char *opening(const char *msg) {
 #endif
     if (sess_title) buf_fmt(&t_hint, " (\"%s\")", sess_title);
     buf_fmt(&o, "[minar] %s %s%s. Transcript: %s (JSONL: meta|user|tool|assistant|host|title; sessions in ~/.minar/sessions/).%s\n"
-            "Tools: Bash, WebSearch. Memory: %s (<=8 KB), ~/.minar/projects/<name>.md (<=24 KB, on demand); update in place, no progress logs. %s\n"
+            "Tools: Bash, WebSearch. Memory: %s (<=8 KB), ~/.minar/projects/<name>.md (<=24 KB); "
+            "Skills: ./.agents/skills/*/SKILL.md (overrides ~/.minar/skills/*/SKILL.md) — check/read via Bash when relevant; update memory in place, no progress logs. %s\n"
             "Host calls (via Bash): `%s call done \"<evidence>\"` (all requested work finished & verified), "
             "`%s call need_human \"<question>\"` (blocked on a real decision; non-blocking, continue unblocked work), "
             "`%s call title \"<short title>\"` (name the session once topic is clear, <=30 chars, in user's language; what the whole session is for, never the current step), "
-            "`%s call handoff`, `%s call status`.\n%s%s%s---\n",
+            "`%s call handoff`, `%s call status`.\n%s---\n",
             need_opening == 1 ? "Session" : "New context window for session", sess_id,
             t_hint.p ? t_hint.p : "", sess_path,
             src_hint.p ? src_hint.p : "", digest_path,
@@ -436,9 +378,9 @@ static char *opening(const char *msg) {
                 ? "Search transcripts via Bash (tail/rg)."
                 : "Read needed context from the transcript tail (and earlier decisions) via Bash before acting.",
             self_bin, self_bin, self_bin, self_bin, self_bin,
-            proj.p ? proj.p : "", skb.p ? skb.p : "", mem.p ? mem.p : "");
+            mem.p ? mem.p : "");
     buf_add(&o, msg, strlen(msg));
-    free(src_hint.p), free(t_hint.p), free(proj.p), free(skb.p), free(mem.p);
+    free(src_hint.p), free(t_hint.p), free(mem.p);
     char *clean = utf8_clean(o.p);
     free(o.p);
     return clean;
@@ -1710,11 +1652,9 @@ int main(int argc, char **argv) {
     ccwd = utf8_clean(cwd);
 
     char *root = cat(home, "/.minar"), *sdir = cat(root, "/sessions/"), id[64];
-    proj_dir = cat(root, "/projects/");
-    skills_dir = cat(root, "/skills/");
     digest_path = cat(root, "/digest.md");
     hist_path = cat(root, "/history");
-    mkdir(root, 0755), mkdir(sdir, 0755), mkdir(proj_dir, 0755), mkdir(skills_dir, 0755);
+    mkdir(root, 0755), mkdir(sdir, 0755);
     if (resume) sess_id = strdup(resume), need_opening = 2;
     else {
         time_t t = time(NULL);
