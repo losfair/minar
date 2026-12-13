@@ -1705,12 +1705,23 @@ class T(unittest.TestCase):
                 f'{s1}\t老会话标题\t{b.cwd}',
             ], lines)
 
-            # `minar --resume <id>` resumes cleanly with restored title in new window opening
+            # `minar --resume <id>` in REPL replays transcript history to stderr; `-p` mode stays quiet
             r4 = b.run('--resume', s1, '-p', 'continue old')
             assert_clean(r4.stderr)
             self.assertEqual(r4.returncode, 0, r4.stderr)
+            self.assertNotIn('> SET_TITLE:老会话标题', r4.stderr)
             p_cont = [p for p in b.prompts() if 'continue old' in p][0]
             self.assertIn(f'New context window for session {s1} ("老会话标题")', p_cont)
+
+            r5 = b.run('--resume', s1, stdin='/quit\n')
+            assert_clean(r5.stderr)
+            self.assertEqual(r5.returncode, 0, r5.stderr)
+            self.assertIn('> SET_TITLE:老会话标题', r5.stderr)
+            self.assertIn('[minar] title: 老会话标题', r5.stderr)
+            self.assertIn('> continue old', r5.stderr)
+            self.assertIn('Hello from claude', r5.stderr)
+            self.assertIn(f'session {s1} — 老会话标题', r5.stderr)
+            self.assertEqual(r5.stdout, '')
         finally:
             b.close()
 

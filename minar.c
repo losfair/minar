@@ -296,16 +296,20 @@ static void logj(json_t *o) {
     json_decref(o);
 }
 
-static void log_tool(const char *name, const char *in, const char *out, int done) {
-    char *co = clip(out ? out : ""), *ci = utf8_clean(in), *o = utf8_clean(co);
-    free(co);
-    break_text();
-    ui_mode(UI_IDLE);
+static void show_tool(const char *name, const char *ci) {
     size_t n = strcspn(ci, "\n");
     if (n > 120) { n = 120; while (n && ((unsigned char)ci[n] & 0xC0) == 0x80) n--; }
     const char *dot = MB_CUR_MAX > 1 ? "·" : "*";
     if (ansi) fprintf(stderr, "\033[2;36m%s\033[0m \033[1;36m%s\033[0m \033[2m%.*s\033[0m\n", dot, name, (int)n, ci);
     else fprintf(stderr, "%s %s: %.*s\n", dot, name, (int)n, ci);
+}
+
+static void log_tool(const char *name, const char *in, const char *out, int done) {
+    char *co = clip(out ? out : ""), *ci = utf8_clean(in), *o = utf8_clean(co);
+    free(co);
+    break_text();
+    ui_mode(UI_IDLE);
+    show_tool(name, ci);
     logj(json_pack("{s:s,s:I,s:s,s:s,s:s}", "t", "tool", "ts", now(), "name", name, "in", ci, "out", o));
     if (done) turn_tools++;
     free(ci), free(o);
@@ -1463,7 +1467,7 @@ static char **complete(const char *t, int start, int end) {
     return rl_completion_matches(t, comp_gen);
 }
 
-static void resume_load_state(const char *path) {
+static void resume_load_state(const char *path, int show) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return;
     Rd rd = {.fd = fd};
@@ -1472,23 +1476,40 @@ static void resume_load_state(const char *path) {
         json_t *j = json_loads(l, 0, NULL);
         if (!j) continue;
         const char *t = jps(j, "t");
-        if (eq(t, "user")) user_turns++;
-        else if (eq(t, "title")) {
+        if (eq(t, "user")) {
+            user_turns++;
+            const char *s = jps(j, "text");
+            if (show && s && *s) {
+                if (ansi) fprintf(stderr, "\n\033[1;36m%s\033[0m %s\n", MB_CUR_MAX > 1 ? "❯" : ">", s);
+                else fprintf(stderr, "\n> %s\n", s);
+            }
+        } else if (eq(t, "tool")) {
+            const char *name = jps(j, "name"), *in = jps(j, "in");
+            if (show && name) show_tool(name, in ? in : "");
+        } else if (eq(t, "assistant")) {
+            const char *s = jps(j, "text");
+            if (show && s && *s) fprintf(stderr, "%s%s", s, s[strlen(s) - 1] == '\n' ? "" : "\n");
+        } else if (eq(t, "title")) {
             const char *s = jps(j, "title");
-            if (s && *s) { free(sess_title); sess_title = strdup(s); title_manual = 1; title_turn = user_turns; }
-        } else if (eq(t, "host") && eq(jps(j, "tool"), "title")) {
-            const char *s = jps(j, "arg");
-            if (s && *s && !title_manual) {
+            if (s && *s) {
+                free(sess_title); sess_title = strdup(s); title_manual = 1; title_turn = user_turns;
+                if (show) note("title: %s", s);
+            }
+        } else if (eq(t, "host")) {
+            const char *tool = jps(j, "tool"), *s = jps(j, "arg");
+            if (eq(tool, "title") && s && *s && !title_manual) {
                 if (sess_title && !eq(sess_title, s)) title_changes++;
                 free(sess_title);
                 sess_title = strdup(s);
                 title_turn = user_turns;
             }
+            if (show && tool) note("%s%s%s", tool, s && *s ? ": " : "", s && *s ? s : "");
         }
         json_decref(j);
     }
     free(rd.b);
     close(fd);
+    if (show) fflush(stderr);
     set_term_title();
 }
 
@@ -1661,7 +1682,7 @@ int main(int argc, char **argv) {
         if (!f) { fprintf(stderr, "minar: no session %s\n", sess_path); return 1; }
         if (!fseek(f, -1, SEEK_END) && fgetc(f) != '\n') { fseek(f, 0, SEEK_END); fputc('\n', f); }
         fclose(f);
-        resume_load_state(sess_path);
+        resume_load_state(sess_path, !prompt);
     }
 
     struct sigaction sa = {0};
@@ -1672,7 +1693,7 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     host_init();
-    note("session %s (%s)", sess_id, drv->name);
+    note("session %s%s%s (%s)", sess_id, sess_title ? " — " : "", sess_title ? sess_title : "", drv->name);
 
     if (isatty(0)) {
         can_steer = 1;
