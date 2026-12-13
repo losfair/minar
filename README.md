@@ -37,12 +37,16 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 - Turn-end contract (inspired by `monoid`): the agent ends every reply with a
   final `[done]` or `[need_human]` line.
   - No terminal state → minar automatically nudges it to keep working (resetting
-    the nudge counter on tool progress; capped at 2 consecutive no-tool nudges).
+    the consecutive no-tool counter on tool progress; capped at 2 consecutive
+    no-tool nudges and 10 nudges total).
   - `[need_human]` → non-blocking: minar shows the question (user can answer
     anytime via mid-turn steering) and keeps the agent running on all unblocked
     work; only if the agent repeats `[need_human]` with no unblocked work left
     does minar pause for human input (staying alive even in `-p` mode until the
     human replies and the task reaches `[done]`, or stdin closes / Ctrl-C).
+- `-p` exit codes: `0` = `[done]`, `1` = driver error / missing binary, `2` = bad args,
+  `3` = stopped without `[done]` (unanswered `[need_human]` EOF or nudge cap reached),
+  `130` = interrupted by Ctrl-C.
 - Automatic recovery: when the agent crashes or stops with a turn error
   (outage, overload, quota exhaustion), minar retries indefinitely with
   exponential backoff (`1s → 2s → 4s → ... → 30m` cap with jitter, resetting
@@ -58,7 +62,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   - Any other `/...` input is rejected instead of forwarded to the agent.
 - Mid-turn steering: in an interactive terminal, type a message (or `/status`) and press Enter while a turn is running to steer the active agent (`claude` queued `user` frame, `codex` `turn/steer`, `agy` mid-turn `session/prompt`).
 - Ctrl-C in a turn sends the agent's own cancel and keeps the process;
-  a second Ctrl-C sends it SIGTERM.
+  a second Ctrl-C sends it SIGTERM (third: SIGKILL). `SIGTERM`/`SIGHUP` to minar forwards `SIGTERM` to the child process group before exiting.
 
 ## Files
 

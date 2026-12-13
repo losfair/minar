@@ -51,6 +51,10 @@ def starts_count():
     with open(LOG) as f: return sum(1 for l in f if json.loads(l).get('ev') == 'start')
 
 def claude():
+    if os.environ.get('FAKE_BLOCK_STDIN'):
+        import time
+        log(ev='waiting')
+        while True: time.sleep(10)
     nudge_step = 0
     while True:
         m = inp()
@@ -65,6 +69,22 @@ def claude():
             out({'type': 'result', 'subtype': 'success', 'is_error': False,
                  'usage': {'input_tokens': k, 'cache_creation_input_tokens': k * 2, 'cache_read_input_tokens': k * 4, 'output_tokens': 17},
                  'modelUsage': mu})
+        if 'SAMELINE_DONE' in t:
+            msg = 'All finished. [done]'
+            delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
+        if 'SAMELINE_NH' in t:
+            msg = 'Which port? [need_human]'
+            delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
+        if 'TOOL_NO_TAG' in t or ('No `[done]`/`[need_human]` state' in t and os.environ.get('FAKE_TOOL_NOTAG')):
+            use({'type': 'tool_use', 'id': 'tnt', 'name': 'Bash', 'input': {'command': 'check'}})
+            res('tnt', 'ok')
+            msg = 'checked, still no tag'
+            delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
+        if 'BLOCKSTDIN' in t:
+            pass
+        if 'ERRTEXT' in t:
+            delta('API error: overloaded'); use({'type': 'text', 'text': 'API error: overloaded'})
+            out({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'result': 'overloaded'}); continue
         if 'NUDGE_PROGRESS' in t or nudge_step > 0:
             nudge_step += 1
             if nudge_step < 3:
@@ -167,6 +187,24 @@ def codex():
             elif 'CRASH' in t: log(ev='crash'); os._exit(1)
             if 'ERRONCE' in t and starts_count() == 1:
                 out({'method': 'turn/completed', 'params': {'turn': {'id': turn, 'status': 'failed', 'error': {'message': 'rate_limit'}}}}); continue
+            if 'STEERQUEUE' in t:
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'first'}})
+                log(ev='waiting'); s = inp()
+                assert s.get('method') == 'turn/steer', s
+                log(ev='steer_got')
+                # Wait briefly so second steer arrives while steer-A is still in flight
+                import time; time.sleep(0.25)
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'first'}}})
+                done('completed')
+                out({'id': s['id'], 'error': {'code': -32000, 'message': 'no active turn'}})
+                m2 = inp()
+                assert m2.get('method') == 'turn/start', m2
+                t2 = 'tu-%d' % m2['id']
+                out({'id': m2['id'], 'result': {'turn': {'id': t2}}})
+                stxt = m2['params']['input'][0]['text']
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'both:' + stxt.replace('\n', '|') + '\n[done]'}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'both:' + stxt.replace('\n', '|') + '\n[done]'}}})
+                out({'method': 'turn/completed', 'params': {'turn': {'id': t2, 'status': 'completed'}}}); continue
             if 'STEERREFUSE' in t:
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'first'}})
                 log(ev='waiting'); s = inp()
@@ -484,7 +522,7 @@ class T(unittest.TestCase):
         p.send_signal(signal.SIGINT)
         _, err = p.communicate(timeout=5)
         assert_clean(err)
-        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.returncode, 130)
         self.assertIn('claude exited', err)
         self.assertEqual([r['t'] for r in self.b.records()], ['meta', 'user'])
 
@@ -1087,7 +1125,7 @@ class T(unittest.TestCase):
             p.send_signal(signal.SIGINT)
             _, err = p.communicate(timeout=5)
             assert_clean(err)
-            self.assertEqual(p.returncode, 1, err)
+            self.assertEqual(p.returncode, 130, err)
             self.assertIn('retrying in 1s (attempt 1', err)
             self.assertIn('retrying in 2s (attempt 2', err)
             self.assertIn('retry cancelled', err)
@@ -1220,26 +1258,144 @@ class T(unittest.TestCase):
         finally:
             b2.close()
 
-        # 3. [need_human] with closed stdin exits cleanly on EOF instead of hanging
+        # 3. [need_human] with closed stdin exits cleanly with rc=3 instead of hanging
         b2e = Box()
         try:
             r = b2e.run('-p', 'NEED_HUMAN', stdin='')
-            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.returncode, 3, r.stderr)
             self.assertIn('stopped waiting for human input', r.stderr)
             self.assertEqual(len(b2e.prompts()), 2)
         finally:
             b2e.close()
 
-        # 4. Stubborn agent with zero tools stops after 2 consecutive nudges (3 total sends)
+        # 4. Stubborn agent with zero tools stops after 2 consecutive nudges (3 total sends, rc=3)
         b3 = Box()
         try:
             r = b3.run('-p', 'STUBBORN')
-            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.returncode, 3, r.stderr)
             self.assertEqual(len(b3.prompts()), 3)
             self.assertIn('nudging (1/2)', r.stderr)
             self.assertIn('nudging (2/2)', r.stderr)
+            self.assertNotIn('\x1b[K', r.stderr)
         finally:
             b3.close()
+
+    def test_audit3_regressions(self):
+        # 1. P1-1: API error with text must NOT reset backoff (must escalate 1s -> 2s)
+        b1 = Box()
+        try:
+            p = b1.popen('-p', 'ERRTEXT')
+            b1.wait_ev(n=2, ev='start')
+            time.sleep(0.35)
+            p.send_signal(signal.SIGINT)
+            _, err = p.communicate(timeout=5)
+            assert_clean(err)
+            self.assertEqual(p.returncode, 130, err)
+            self.assertIn('retrying in 1s (attempt 1', err)
+            self.assertIn('retrying in 2s (attempt 2', err)
+        finally:
+            b1.close()
+
+        # 2. P1-3 + Proposal A.1/A.2: same-line [done]/[need_human] recognized; tool-loop hits total cap (10 nudges -> rc=3)
+        b2 = Box()
+        try:
+            r = b2.run('-p', 'SAMELINE_DONE')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(b2.prompts()), 1)
+        finally:
+            b2.close()
+        b3 = Box()
+        try:
+            r = b3.run('-p', 'SAMELINE_NH', stdin='')
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertIn('blocked on [need_human]; waiting for reply', r.stderr)
+        finally:
+            b3.close()
+        b4 = Box(FAKE_TOOL_NOTAG='1')
+        try:
+            r = b4.run('-p', 'TOOL_NO_TAG')
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertEqual(len(b4.prompts()), 11)   # 1 initial + 10 nudges total cap
+        finally:
+            b4.close()
+
+        # 3. P2-4 + P2-5: handoff before nudge preserves original task; piped stderr has no ANSI clear
+        b5 = Box(FAKE_WIN='100')
+        try:
+            r = b5.run('--handoff-at', '1', '-p', 'STUBBORN ORIG_TASK_42 CTX=500')
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertNotIn('\x1b[K', r.stderr)
+            sts = b5.starts()
+            self.assertGreaterEqual(len(sts), 2)
+            self.assertIn('ORIG_TASK_42', b5.prompts(sts[1]['pid'])[0])
+        finally:
+            b5.close()
+
+        # 4. Proposal E: SIGTERM to minar forwards SIGTERM to child process group
+        b6 = Box()
+        try:
+            p = b6.popen('-p', 'HANG')
+            b6.wait_ev(ev='waiting')
+            p.send_signal(signal.SIGTERM)
+            p.communicate(timeout=5)
+            self.assertEqual(p.returncode, -signal.SIGTERM)
+            b6.wait_ev(ev='sigterm', timeout=5)
+        finally:
+            b6.close()
+
+        # 5. P2-1 + T4: codex steer-B queued while steer-A is in flight is preserved when steer-A is refused
+        import pty, select
+        b7 = Box()
+        master, slave = pty.openpty()
+        env = dict(b7.env, TERM='xterm-256color', LANG='C.UTF-8')
+        proc = subprocess.Popen([MINAR, '--driver', 'codex'], stdin=slave, stdout=slave, stderr=slave, env=env, cwd=b7.cwd, close_fds=True)
+        os.close(slave)
+        buf = bytearray()
+        def drain(needle=None, timeout=5.0):
+            end = time.time() + timeout
+            while time.time() < end:
+                r, _, _ = select.select([master], [], [], 0.05)
+                if r:
+                    try:
+                        c = os.read(master, 4096)
+                        if not c: break
+                        buf.extend(c)
+                    except OSError:
+                        break
+                if needle and needle in buf: return True
+            return needle is None or needle in buf
+        try:
+            self.assertTrue(drain(b'[codex]'))
+            os.write(master, b'STEERQUEUE task\r')
+            b7.wait_ev(ev='waiting')
+            os.write(master, b'steer-A\r')
+            b7.wait_ev(ev='steer_got')
+            os.write(master, b'steer-B\r')
+            self.assertTrue(drain(b'both:steer-A|steer-B'), buf.decode('utf-8', 'replace'))
+            time.sleep(0.15)
+            os.write(master, b'/quit\r')
+            drain(timeout=3.0)
+            proc.wait(timeout=10)
+        finally:
+            os.close(master)
+            if proc.poll() is None: proc.kill(); proc.wait()
+            b7.close()
+        out = buf.decode('utf-8', 'replace')
+        assert_clean(out)
+        self.assertEqual(proc.returncode, 0, out)
+
+        # 6. P2-3: blocking write >64KB pipe buffer is interrupted by SIGINT -> rc=130
+        b8 = Box(FAKE_BLOCK_STDIN='1')
+        try:
+            p = b8.popen('-p', 'X' * 130000)
+            b8.wait_ev(ev='waiting')
+            time.sleep(0.2)
+            p.send_signal(signal.SIGINT)
+            _, err = p.communicate(timeout=5)
+            assert_clean(err)
+            self.assertEqual(p.returncode, 130, err)
+        finally:
+            b8.close()
 
 
 if __name__ == '__main__':

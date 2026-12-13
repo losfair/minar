@@ -43,13 +43,21 @@ static void buf_fmt(Buf *b, const char *fmt, ...) {
     for (size_t want = 256;;) {
         buf_grow(b, want);
         va_start(ap, fmt);
-        size_t n = vsnprintf(b->p + b->n, b->cap - b->n, fmt, ap);
+        int k = vsnprintf(b->p + b->n, b->cap - b->n, fmt, ap);
         va_end(ap);
+        if (k < 0) return;
+        size_t n = (size_t)k;
         if (n < b->cap - b->n) { b->n += n; return; }
         want = n;
     }
 }
 static char *cat(const char *a, const char *b) { Buf r = {0}; buf_fmt(&r, "%s%s", a, b); return r.p; }
+static char *trim(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) s[--n] = 0;
+    return s;
+}
 
 /* O(n) raw-fd line reader shared by child stdout, mid-turn stdin, and piped REPL. */
 typedef struct { int fd; char *b; size_t len, off, scan, cap; } Rd;
@@ -140,15 +148,6 @@ static void fix_escapes(char *s) {
     }
 }
 
-static int write_all(int fd, const char *s, size_t n) {
-    while (n) {
-        ssize_t k = write(fd, s, n);
-        if (k > 0) s += k, n -= (size_t)k;
-        else if (!(k < 0 && errno == EINTR)) return -1;
-    }
-    return 0;
-}
-
 static char *clip(const char *s) {
     size_t n = strlen(s), h = OUT_MAX / 2, t = n - OUT_MAX / 2;
     if (n <= OUT_MAX) return strdup(s);
@@ -190,13 +189,13 @@ static struct {
     pid_t pid; int in; Rd rd;
     long id, turn_req, steer_req;
     int inflight, turn_done;
-    char *thread, *turn, *steer_txt, *steer_retry, last_uuid[32];
+    char *thread, *turn, *steer_txt, last_uuid[32];
     Buf steer_q;
 } ch;
 static long long ctx, win, base_in, base_cached, base_out, win_in, win_cached, win_out;
 static int need_opening;          /* 1: fresh session, 2: new context window */
-static volatile sig_atomic_t intr;
-static int intr_seen, in_turn, cancelled, streamed, steered, steered_now, ansi, can_steer, steer_eof, one_shot;
+static volatile sig_atomic_t intr, ch_pgid;
+static int intr_seen, in_turn, streamed, steered, steered_now, ansi, can_steer, steer_eof, one_shot;
 static int ui_st = UI_IDLE, ui_nl = 1;
 static Buf text;
 static Rd steer_rd = {.fd = 0};
@@ -223,7 +222,7 @@ static json_int_t now(void) { return (json_int_t)time(NULL); }
 
 static void ui_mode(int m) {
     if (ui_st == m) return;
-    if (ui_st == UI_WAIT) { fputs("\r\033[K", stderr); fflush(stderr); }
+    if (ui_st == UI_WAIT && ansi) { fputs("\r\033[K", stderr); fflush(stderr); }
     else if (ui_st == UI_THINK) { if (ansi) fputs("\033[0m", stderr); if (!ui_nl) fputc('\n', stderr); fflush(stderr); }
     else if (ui_st == UI_TEXT && !ui_nl) { putchar('\n'); fflush(stdout); }
     ui_st = m, ui_nl = 1;
@@ -283,7 +282,7 @@ static void logj(json_t *o) {
     json_decref(o);
 }
 
-static void log_tool(const char *name, const char *in, const char *out) {
+static void log_tool(const char *name, const char *in, const char *out, int done) {
     char *co = clip(out ? out : ""), *ci = utf8_clean(in), *o = utf8_clean(co);
     free(co);
     break_text();
@@ -294,7 +293,7 @@ static void log_tool(const char *name, const char *in, const char *out) {
     if (ansi) fprintf(stderr, "\033[2;36m%s\033[0m \033[1;36m%s\033[0m \033[2m%.*s\033[0m\n", dot, name, (int)n, ci);
     else fprintf(stderr, "%s %s: %.*s\n", dot, name, (int)n, ci);
     logj(json_pack("{s:s,s:I,s:s,s:s,s:s}", "t", "tool", "ts", now(), "name", name, "in", ci, "out", o));
-    turn_tools++;
+    if (done) turn_tools++;
     free(ci), free(o);
 }
 
@@ -439,7 +438,7 @@ static int spawn(const char **argv) {
     }
     close(a[0]), close(b[1]);
     if (p < 0) { close(a[1]); close(b[0]); return -1; }
-    ch.pid = p, ch.in = a[1], ch.rd.fd = b[0];
+    ch.pid = p, ch_pgid = (sig_atomic_t)p, ch.in = a[1], ch.rd.fd = b[0];
     ch.rd.len = ch.rd.off = ch.rd.scan = 0;
     ch.id = ch.turn_req = ch.steer_req = ch.inflight = ch.turn_done = 0;
     ch.last_uuid[0] = 0;
@@ -452,7 +451,7 @@ static void slot_free(int k) {
 }
 static void slot_flush(void) {
     for (int k = 0; k < SLOTS; k++)
-        if (slot[k].id) { log_tool(slot[k].name, slot[k].in, ""); slot_free(k); }
+        if (slot[k].id) { log_tool(slot[k].name, slot[k].in, "", 0); slot_free(k); }
 }
 
 static int wait_exit(pid_t pid, int *st) {
@@ -476,9 +475,10 @@ static void close_child(void) {
             while (waitpid(ch.pid, &st, 0) < 0 && errno == EINTR) ;
         }
     }
+    ch_pgid = 0;
     last_exit = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-    free(ch.thread), free(ch.turn), free(ch.steer_txt), free(ch.steer_retry), free(ch.steer_q.p);
-    ch.pid = 0, ch.thread = ch.turn = ch.steer_txt = ch.steer_retry = NULL, ch.steer_q = (Buf){0};
+    free(ch.thread), free(ch.turn), free(ch.steer_txt), free(ch.steer_q.p);
+    ch.pid = 0, ch.thread = ch.turn = ch.steer_txt = NULL, ch.steer_q = (Buf){0};
     ch.inflight = ch.turn_done = 0, ch.steer_req = 0;
     base_in += win_in, base_cached += win_cached, base_out += win_out;
     win_in = win_cached = win_out = 0;
@@ -486,6 +486,12 @@ static void close_child(void) {
 }
 
 static void on_sigint(int s) { (void)s; intr++; }
+static void on_term(int s) {
+    pid_t p = (pid_t)ch_pgid;
+    if (p > 0) { if (kill(-p, SIGTERM) < 0) kill(p, SIGTERM); }
+    signal(s, SIG_DFL);
+    raise(s);
+}
 
 /* 1st Ctrl-C in turn: protocol cancel; 2nd: SIGTERM group; 3rd+: SIGKILL group. */
 static void handle_intr(void) {
@@ -493,7 +499,6 @@ static void handle_intr(void) {
     intr = 0;
     if (++intr_seen == 1 && in_turn) {
         note("interrupting (Ctrl-C again sends SIGTERM)");
-        cancelled = 1;
         drv->cancel();
     } else if (ch.pid) {
         int sig = intr_seen >= 3 ? SIGKILL : SIGTERM;
@@ -513,7 +518,7 @@ static int pselect_intr(int want_child, int want_stdin, int timeout_sec) {
     for (;;) {
         if (intr) {
             sigprocmask(SIG_SETMASK, &old, NULL);
-            if (timeout_sec >= 0) { intr = 0; cancelled = 1; return -1; }
+            if (timeout_sec >= 0) { intr = 0; intr_seen++; return -1; }
             handle_intr();
             sigprocmask(SIG_BLOCK, &blk, &old);
             continue;
@@ -548,12 +553,10 @@ static int pselect_intr(int want_child, int want_stdin, int timeout_sec) {
 }
 
 static void handle_steer(char *l) {
-    size_t n = strlen(l);
-    while (n && (l[n - 1] == '\r' || l[n - 1] == ' ' || l[n - 1] == '\t' || l[n - 1] == '\n')) l[--n] = 0;
-    while (*l == ' ' || *l == '\t') l++;
+    l = trim(l);
     if (!*l) return;
     if (eq(l, "/status")) { status(); return; }
-    if (cancelled) return;
+    if (intr_seen) return;
     if (l[0] == '/') {
         note("only /status allowed mid-turn (finish or Ctrl-C before %.*s)", (int)strcspn(l, " \t"), l);
         return;
@@ -574,7 +577,6 @@ static void poll_steer(void) {
     char *l;
     while (rd_pop(&steer_rd, &l)) {
         size_t n = strlen(l);
-        if (n && l[n - 1] == '\r') l[--n] = 0;
         if (joined.n) buf_add(&joined, "\n", 1);
         buf_add(&joined, l, n);
     }
@@ -593,7 +595,7 @@ static json_t *read_msg(void) {
     for (;;) {
         handle_intr();
         if (rd_pop(&ch.rd, &l)) { if ((j = parse_line(l))) return j; continue; }
-        int m = pselect_intr(1, in_turn && can_steer && !steer_eof && !cancelled, -1);
+        int m = pselect_intr(1, in_turn && can_steer && !steer_eof && !intr_seen, -1);
         if (m < 0) return NULL;
         if (m & 1) {
             int f = rd_feed(&ch.rd);
@@ -602,6 +604,20 @@ static json_t *read_msg(void) {
         }
         if (m & 2) poll_steer();
     }
+}
+
+static int write_all(int fd, const char *s, size_t n) {
+    while (n) {
+        if (intr) {
+            intr = 0, intr_seen++;
+            if (ch.pid) { if (kill(-ch.pid, SIGTERM) < 0) kill(ch.pid, SIGTERM); }
+            return -1;
+        }
+        ssize_t k = write(fd, s, n);
+        if (k > 0) s += k, n -= (size_t)k;
+        else if (!(k < 0 && errno == EINTR)) return -1;
+    }
+    return 0;
 }
 
 static void send_json(json_t *j) {
@@ -700,7 +716,7 @@ static void cl_tool_result(const char *id, json_t *content) {
         if (s) buf_fmt(&b, "%s%s", b.n ? "\n" : "", s);
     }
     for (int k = 0; k < SLOTS; k++)
-        if (slot[k].id && eq(id, slot[k].id)) { log_tool(slot[k].name, slot[k].in, b.p); slot_free(k); break; }
+        if (slot[k].id && eq(id, slot[k].id)) { log_tool(slot[k].name, slot[k].in, b.p, 1); slot_free(k); break; }
     free(b.p);
 }
 static int cl_uuid_seen(json_t *j) {
@@ -731,7 +747,7 @@ static int cl_line(json_t *j) {
                 const char *name = jps(c, "name") ? jps(c, "name") : "?";
                 int s = 0;
                 while (s < SLOTS && slot[s].id) s++;
-                if (s == SLOTS) { log_tool(name, in, ""); free(in); continue; }
+                if (s == SLOTS) { log_tool(name, in, "", 0); free(in); continue; }
                 slot[s].id = strdup(jps(c, "id") ? jps(c, "id") : "");
                 slot[s].name = strdup(name);
                 slot[s].in = in;
@@ -751,12 +767,12 @@ static int cl_line(json_t *j) {
         json_object_foreach(json_object_get(j, "modelUsage"), k, u)
             if (jint(u, "contextWindow") > w) w = jint(u, "contextWindow");
         if (w) win = w;
-        if (json_is_true(json_object_get(j, "is_error")) && !cancelled && !eq(jps(j, "terminal_reason"), "aborted_tools")) {
+        if (json_is_true(json_object_get(j, "is_error")) && !intr_seen && !eq(jps(j, "terminal_reason"), "aborted_tools")) {
             const char *r = jps(j, "result");
             note("claude error: %s", r ? r : jps(j, "subtype") ? jps(j, "subtype") : "?");
             return 2;
         }
-        if (!cancelled && (jint(j, "queued_turn_count") > 0 || !cl_uuid_seen(j))) return 0;
+        if (!intr_seen && (jint(j, "queued_turn_count") > 0 || !cl_uuid_seen(j))) return 0;
         return 1;
     }
     return 0;
@@ -785,9 +801,8 @@ static int cx_start(void) {
 }
 static void cx_send(const char *t) {
     free(ch.turn), ch.turn = NULL;
-    ch.steer_q.n = 0, ch.steer_req = 0, ch.turn_done = 0;
-    free(ch.steer_txt), free(ch.steer_retry);
-    ch.steer_txt = ch.steer_retry = NULL;
+    ch.steer_req = 0, ch.turn_done = 0;
+    free(ch.steer_txt), ch.steer_txt = NULL;
     ch.turn_req = rpc_send("turn/start", json_pack("{s:s,s:[{s:s,s:s}]}", "threadId", ch.thread,
                                                    "input", "type", "text", "text", t));
 }
@@ -802,6 +817,21 @@ static void cx_steer(const char *t) {
         buf_add(&ch.steer_q, t, strlen(t));
     }
 }
+static void cx_prepend(const char *t) {
+    Buf b = {0};
+    buf_add(&b, t, strlen(t));
+    if (ch.steer_q.n) { buf_add(&b, "\n", 1); buf_add(&b, ch.steer_q.p, ch.steer_q.n); }
+    free(ch.steer_q.p);
+    ch.steer_q = b;
+}
+static int cx_flush(int start) {
+    if (intr_seen || !ch.steer_q.n) return 0;
+    char *q = ch.steer_q.p;
+    ch.steer_q = (Buf){0};
+    (start ? cx_send : cx_steer)(q);
+    free(q);
+    return 1;
+}
 static void cx_cancel(void) {
     if (ch.turn) rpc_send("turn/interrupt", json_pack("{s:s,s:s}", "threadId", ch.thread, "turnId", ch.turn));
 }
@@ -810,26 +840,23 @@ static int cx_line(json_t *j) {
     json_t *id = json_object_get(j, "id"), *it;
     if (id && m) { reverse(j); return 0; }
     if (id) {
-        long rid = (long)json_integer_value(id);
-        if (rid == ch.steer_req) {
+        long rid = json_is_integer(id) ? (long)json_integer_value(id) : 0;
+        if (ch.steer_req && rid == ch.steer_req) {
             ch.steer_req = 0;
-            if (json_object_get(j, "error") && ch.steer_txt && !cancelled) {
-                char *retry = ch.steer_txt;
-                ch.steer_txt = NULL;
-                if (ch.turn_done) { cx_send(retry); free(retry); return 0; }
-                free(ch.steer_retry), ch.steer_retry = retry;
-            } else {
-                free(ch.steer_txt), ch.steer_txt = NULL;
-                if (ch.turn_done) return 1;
-                if (!cancelled && ch.steer_q.n) { char *q = strdup(ch.steer_q.p); ch.steer_q.n = 0; cx_steer(q); free(q); }
-            }
+            char *txt = ch.steer_txt;
+            ch.steer_txt = NULL;
+            if (json_object_get(j, "error") && txt && !intr_seen) cx_prepend(txt);
+            free(txt);
+            if (ch.turn_done) return cx_flush(1) ? 0 : 1;
+            cx_flush(0);
             return 0;
         }
         if (rid != ch.turn_req) { rpc_error(j); return 0; }
         if (rpc_error(j)) return 2;
+        free(ch.turn);
         ch.turn = sdup(jps(j, "result.turn.id"));
-        if (cancelled) cx_cancel();
-        else if (ch.steer_q.n) { char *q = strdup(ch.steer_q.p); ch.steer_q.n = 0; cx_steer(q); free(q); }
+        if (intr_seen) cx_cancel();
+        else cx_flush(0);
     } else if (eq(m, "item/agentMessage/delta")) {
         say(jps(j, "params.delta"));
         streamed = 1;
@@ -841,11 +868,11 @@ static int cx_line(json_t *j) {
         it = jp(j, "params.item");
         t = jps(it, "type");
         if (eq(t, "agentMessage")) { add_block(jps(it, "text")); streamed = 0; }
-        else if (eq(t, "commandExecution")) log_tool("Bash", jps(it, "command"), jps(it, "aggregatedOutput"));
-        else if (eq(t, "webSearch")) log_tool("WebSearch", jps(it, "query"), "");
+        else if (eq(t, "commandExecution")) log_tool("Bash", jps(it, "command"), jps(it, "aggregatedOutput"), 1);
+        else if (eq(t, "webSearch")) log_tool("WebSearch", jps(it, "query"), "", 1);
         else if (eq(t, "fileChange")) {
             char *in = json_dumps(json_object_get(it, "changes"), JSON_COMPACT);
-            log_tool("apply_patch", in, jps(it, "status"));
+            log_tool("apply_patch", in, jps(it, "status"), 1);
             free(in);
         }
     } else if (eq(m, "thread/tokenUsage/updated")) {
@@ -861,9 +888,7 @@ static int cx_line(json_t *j) {
             return 2;
         }
         if (ch.steer_req) { ch.turn_done = 1; return 0; }
-        if (ch.steer_retry && !cancelled) { char *r = ch.steer_retry; ch.steer_retry = NULL; cx_send(r); free(r); return 0; }
-        if (ch.steer_q.n && !cancelled) { char *q = strdup(ch.steer_q.p); ch.steer_q.n = 0; cx_send(q); free(q); return 0; }
-        return 1;
+        return cx_flush(1) ? 0 : 1;
     } else if (eq(m, "error") && (s = jps(j, "params.error.message")))
         note("codex: %s", s);
     return 0;
@@ -923,7 +948,7 @@ static int ag_line(json_t *j) {
         ro = json_object_get(u, "rawOutput");
         if (!(out = jps(ro, "output")) && !(out = json_string_value(ro)) && ro)
             out = dump = json_dumps(ro, JSON_COMPACT | JSON_ENCODE_ANY);
-        log_tool(name, in, out);
+        log_tool(name, in, out, 1);
         free(in), free(dump);
     }
     return 0;
@@ -942,23 +967,32 @@ static const Driver *find_driver(const char *n) {
     return NULL;
 }
 
-/* Check whether the last non-empty line declares [done] or [need_human]. */
+/* Check whether the last non-empty line starts or ends with [done] or [need_human]. */
+static int has_tag(const char *p, size_t len, const char *tag) {
+    size_t tl = strlen(tag);
+    return len >= tl && (!strncmp(p, tag, tl) || !strncmp(p + len - tl, tag, tl));
+}
 static int end_state(const char *s, size_t n) {
     while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
     if (!n) return 0;
     size_t i = n;
     while (i && s[i - 1] != '\n') i--;
     while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '*' || s[i] == '`')) i++;
-    const char *p = s + i;
-    size_t len = n - i;
-    if ((len >= 6 && !strncmp(p, "[done]", 6)) || (len >= 10 && !strncmp(p, "[all_done]", 10))) return 1;
-    if (len >= 12 && !strncmp(p, "[need_human]", 12)) return 2;
+    while (n > i && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '*' || s[n - 1] == '`' || s[n - 1] == '.')) n--;
+    if (has_tag(s + i, n - i, "[done]")) return 1;
+    if (has_tag(s + i, n - i, "[need_human]")) return 2;
     return 0;
+}
+static char *nudge_body(const char *prompt, const char *cmsg) {
+    if (!need_opening || steered) return strdup(prompt);
+    Buf b = {0};
+    buf_fmt(&b, "%s\nOriginal request:\n%s", prompt, cmsg);
+    return b.p;
 }
 
 static int turn(const char *msg) {
-    char *cmsg = utf8_clean(msg);
-    int r = 2, logged_user = 0, backoff = 0, nudges = 0, nh_nudged = 0, phase = 0;
+    char *cmsg = utf8_clean(msg), *next = NULL;
+    int rc = 1, r = 2, logged = 0, backoff = 0, nudges = 0, total_nudges = 0, nh_nudged = 0;
     steered = steered_now = 0;
     for (int attempt = 0;; attempt++) {
         json_t *j;
@@ -975,28 +1009,18 @@ static int turn(const char *msg) {
             }
             logj(json_pack("{s:s,s:I,s:s,s:s?,s:s}", "t", "meta", "ts", now(), "driver", drv->name, "model", model, "cwd", ccwd));
         }
-        char *body;
-        if (phase == 3)
-            body = strdup("[minar] [need_human] shown; user can steer anytime. Continue unblocked work now; "
-                          "end with `[done]`, or repeat `[need_human]` only if fully blocked.");
-        else if (phase == 2)
-            body = strdup("[minar] No `[done]`/`[need_human]` state. Keep working if anything remains; "
-                          "end with `[done]` (verified) or `[need_human]` (truly blocked).");
-        else if (logged_user) {
-            Buf b = {0};
-            buf_fmt(&b, "[minar] Previous attempt failed. Read the transcript tail and finish without repeating done work%s%s",
-                    steered ? "." : ":\n", steered ? "" : cmsg);
-            body = b.p;
-        } else {
+        char *body = next;
+        next = NULL;
+        if (!body) {
             body = strdup(cmsg);
-            logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cmsg));
-            logged_user = 1;
+            if (!logged) { logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cmsg)); logged = 1; }
         }
         char *full = need_opening ? opening(body) : strdup(body);
         free(body);
         text.n = 0;
+        ch.steer_q.n = 0;
         if (can_steer) steer_rd.len = steer_rd.off = steer_rd.scan = 0;
-        streamed = cancelled = need_opening = 0;
+        streamed = need_opening = 0;
         in_turn = 1;
         drv->send(full);
         free(full);
@@ -1009,40 +1033,51 @@ static int turn(const char *msg) {
         if (r == 1 || text.n)
             logj(json_pack("{s:s,s:I,s:s,s:I}", "t", "assistant", "ts", now(), "text", text.n ? text.p : "", "ctx", (json_int_t)ctx));
         if (r == 1) {
+            backoff = 0;
             if (ch.pid && ctx >= limit()) {
                 note("ctx %lld >= %lld: next message opens a new window", ctx, limit());
                 close_child();
             }
-            if (cancelled) break;
+            if (intr_seen || intr) { rc = 130; break; }
             int st = end_state(text.p, text.n);
-            if (st == 1) break;          /* [done] */
-            if (st == 2) {               /* [need_human]: do unblocked work first; wait only when truly blocked */
+            if (st == 1) { rc = 0; break; }          /* [done] */
+            if (st == 2) {                           /* [need_human]: do unblocked work first; wait only when truly blocked */
                 if (!nh_nudged || steered_now) {
-                    nh_nudged = 1, nudges = 0, backoff = 0, phase = 3;
+                    nh_nudged = 1, nudges = 0;
+                    next = nudge_body("[minar] [need_human] shown; user can steer anytime. Continue unblocked work now; "
+                                      "end with `[done]`, or repeat `[need_human]` only if fully blocked.", cmsg);
                     note("[need_human] shown; continuing unblocked work (type anytime to reply)");
                     continue;
                 }
-                if (!one_shot) break;    /* REPL prompt itself waits for the human */
+                if (!one_shot) { rc = 0; break; }    /* REPL prompt itself waits for the human */
                 note("blocked on [need_human]; waiting for reply (Ctrl-D/Ctrl-C to stop)");
                 char *reply = read_line(1);
-                if (!reply) { note("stopped waiting for human input"); break; }
+                if (!reply) { rc = intr ? 130 : 3; note("stopped waiting for human input"); break; }
                 free(cmsg);
                 cmsg = utf8_clean(reply);
                 free(reply);
-                logged_user = nh_nudged = nudges = backoff = steered = phase = 0;
+                logged = nh_nudged = nudges = total_nudges = steered = 0;
                 continue;
             }
             if (turn_tools > 0) nudges = 0;
-            if (++nudges > 2) break;
-            backoff = 0, phase = 2;
+            if (++nudges > 2 || ++total_nudges > 10) { rc = 3; break; }
+            next = nudge_body("[minar] No `[done]`/`[need_human]` state. Keep working if anything remains; "
+                              "end with `[done]` (verified) or `[need_human]` (truly blocked).", cmsg);
             note("no [done]/[need_human]; nudging (%d/2)", nudges);
             continue;
         }
         close_child();
-        phase = 0;
 retry_check:
-        if (cancelled || intr_seen || intr || last_exit == 127) break;
-        if (turn_tools > 0 || text.n > 0) backoff = 0;   /* real progress resets retry count & backoff */
+        free(next), next = NULL;
+        if (intr_seen || intr) { rc = 130; break; }
+        if (last_exit == 127) { rc = 1; break; }
+        if (logged) {
+            Buf b = {0};
+            buf_fmt(&b, "[minar] Previous attempt failed. Read the transcript tail and finish without repeating done work%s%s",
+                    steered ? "." : ":\n", steered ? "" : cmsg);
+            next = b.p;
+        }
+        if (turn_tools > 0) backoff = 0;             /* completed tool call resets retry count & backoff */
         int base = backoff < 11 ? (1 << backoff) : 1800;
         if (base > 1800) base = 1800;
         int delay = base >= 4
@@ -1050,10 +1085,10 @@ retry_check:
             : base;
         backoff++;
         note("retrying in %ds (attempt %d, handoff; Ctrl-C to stop)", delay, backoff);
-        if (pselect_intr(0, 0, delay) < 0) { note("retry cancelled"); break; }
+        if (pselect_intr(0, 0, delay) < 0) { note("retry cancelled"); rc = 130; break; }
     }
-    free(cmsg);
-    return r != 1;
+    free(next), free(cmsg);
+    return rc;
 }
 
 static void status(void) {
@@ -1124,9 +1159,7 @@ static char *read_line(int stop_on_intr) {
             if (rr < 0) { if (!stop_on_intr) { fputc('\n', stderr); continue; } return NULL; }
             if (rr == 0) return NULL;
         }
-        while (*l == ' ' || *l == '\t') l++;
-        size_t n = strlen(l);
-        while (n && (l[n - 1] == ' ' || l[n - 1] == '\t' || l[n - 1] == '\r')) l[--n] = 0;
+        l = trim(l);
         if (!*l) { free(raw); continue; }
         if (isatty(0)) add_history(l);
         char *res = strdup(l);
@@ -1233,6 +1266,9 @@ int main(int argc, char **argv) {
     struct sigaction sa = {0};
     sa.sa_handler = on_sigint;
     sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = on_term;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     note("session %s (%s)", sess_id, drv->name);
 
