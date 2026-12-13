@@ -39,6 +39,41 @@ jobs:
           make minar-asan
           python3 test.py ./minar-asan
 
+  token-usage:
+    name: Token Usage
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      release_note: ${{ steps.measure.outputs.release_note }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install tiktoken
+        run: pip3 install --quiet --break-system-packages tiktoken || pip3 install --quiet tiktoken
+      - name: Measure minar.c tokens
+        id: measure
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: python3 .github/token_usage.py --pr-comment /tmp/token-comment.md
+      - name: Comment on PR
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          marker="<!-- minar-token-usage -->"
+          cid=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq ".[] | select(.body | contains(\"${marker}\")) | .id" | head -n1 || true)
+          if [ -n "$cid" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${cid}" -F body=@/tmp/token-comment.md > /dev/null
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@/tmp/token-comment.md > /dev/null
+          fi
+
   build-release:
     name: Build (${{ matrix.target }})
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -109,7 +144,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [build-release]
+    needs: [build-release, token-usage]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -127,6 +162,7 @@ jobs:
       - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
+          TOKEN_NOTE: ${{ needs.token-usage.outputs.release_note }}
         run: |
           n=$(git rev-list --count HEAD)
           ym=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m HEAD)
@@ -140,5 +176,6 @@ jobs:
             gh release create "$tag" minar-*.tar.gz SHA256SUMS.txt \
               --title "$tag" \
               --target "$GITHUB_SHA" \
+              --notes "$TOKEN_NOTE" \
               --generate-notes
           fi
