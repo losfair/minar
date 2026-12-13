@@ -59,7 +59,13 @@ def claude():
         def use(*blocks): out({'type': 'assistant', 'message': {'content': list(blocks), 'usage': {'input_tokens': n // 2, 'cache_creation_input_tokens': n // 4, 'cache_read_input_tokens': n - n // 2 - n // 4}}})
         def res(id, c): out({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': id, 'content': c}]}})
         if 'HANG' in t: delta('hanging'); hang()
-        if 'CRASHONCE' in t:
+        if 'PROGCRASH' in t:
+            sc = starts_count()
+            if sc in (1, 2): log(ev='crash'); os._exit(1)
+            if sc == 3:
+                use({'type': 'tool_use', 'id': 'tp1', 'name': 'Bash', 'input': {'command': 'prog'}})
+                res('tp1', 'ok'); log(ev='crash'); os._exit(1)
+        elif 'CRASHONCE' in t:
             if starts_count() == 1:
                 use({'type': 'tool_use', 'id': 'tc1', 'name': 'Bash', 'input': {'command': 'step1'}})
                 res('tc1', 'step1-ok'); log(ev='crash'); os._exit(1)
@@ -444,9 +450,14 @@ class T(unittest.TestCase):
         self.assertEqual(tools, [('Bash', 'echo hi', 'hi\n'), ('WebSearch', 'minar', 'no results')])
 
     def test_failed_turn_without_text(self):
-        p = self.b.run('--retries', '0', '-p', 'CRASH')
+        p = self.b.popen('-p', 'CRASH')
+        self.b.wait_ev(ev='crash')
+        time.sleep(0.25)
+        p.send_signal(signal.SIGINT)
+        _, err = p.communicate(timeout=5)
+        assert_clean(err)
         self.assertEqual(p.returncode, 1)
-        self.assertIn('claude exited', p.stderr)
+        self.assertIn('claude exited', err)
         self.assertEqual([r['t'] for r in self.b.records()], ['meta', 'user'])
 
     # --- automatic handoff (pure pointer) ---
@@ -1061,7 +1072,7 @@ class T(unittest.TestCase):
             try:
                 r = b.run('--driver', drv, '-p', 'CRASHONCE do task')
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
-                self.assertIn('retrying in 1s (1/5, fresh context window via handoff', r.stderr)
+                self.assertIn('retrying in 1s (attempt 1, fresh context window via handoff', r.stderr)
                 self.assertEqual(r.stdout.strip(), 'Hello from ' + drv)
                 sts = b.starts()
                 self.assertEqual(len(sts), 2, drv)
@@ -1080,7 +1091,7 @@ class T(unittest.TestCase):
             try:
                 r = b.run('--driver', drv, '-p', 'ERRONCE do task')
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
-                self.assertIn('retrying in 1s (1/5, fresh context window via handoff', r.stderr)
+                self.assertIn('retrying in 1s (attempt 1, fresh context window via handoff', r.stderr)
                 self.assertEqual(r.stdout.strip(), 'Hello from ' + drv)
                 sts = b.starts()
                 self.assertEqual(len(sts), 2, drv)
@@ -1092,28 +1103,34 @@ class T(unittest.TestCase):
             finally:
                 b.close()
 
-    def test_retry_exhausted_and_ctrl_c_aborts_backoff(self):
-        # 1. Exhausted retries: --retries 1 tries 2 times total and fails
-        b1 = Box()
+    def test_retry_backoff_and_ctrl_c_aborts(self):
+        # Infinite retry backs off (1s, then 2s) and Ctrl-C immediately stops during backoff
+        b = Box()
         try:
-            r = b1.run('--retries', '1', '-p', 'CRASH')
-            self.assertEqual(r.returncode, 1, r.stderr)
-            self.assertEqual(len(b1.starts()), 2)
-            self.assertIn('retrying in 1s (1/1', r.stderr)
-        finally:
-            b1.close()
-        # 2. Ctrl-C during backoff aborts immediately without spawning attempt 2
-        b2 = Box()
-        try:
-            p = b2.popen('--retries', '5', '-p', 'CRASH')
-            b2.wait_ev(ev='crash')
+            p = b.popen('-p', 'CRASH')
+            b.wait_ev(n=2, ev='crash')
             time.sleep(0.25)
             p.send_signal(signal.SIGINT)
-            out, err = p.communicate(timeout=5)
+            _, err = p.communicate(timeout=5)
             assert_clean(err)
             self.assertEqual(p.returncode, 1, err)
+            self.assertIn('retrying in 1s (attempt 1', err)
+            self.assertIn('retrying in 2s (attempt 2', err)
             self.assertIn('retry cancelled', err)
-            self.assertEqual(len(b2.starts()), 1)
+            self.assertEqual(len(b.starts()), 2)
+        finally:
+            b.close()
+        # Progress (tool call) resets retry count & backoff back to 1s (attempt 1)
+        b2 = Box()
+        try:
+            r = b2.run('-p', 'PROGCRASH')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(b2.starts()), 4)
+            retries = [l for l in r.stderr.splitlines() if 'retrying in ' in l]
+            self.assertEqual(len(retries), 3, retries)
+            self.assertIn('retrying in 1s (attempt 1', retries[0])
+            self.assertIn('retrying in 2s (attempt 2', retries[1])
+            self.assertIn('retrying in 1s (attempt 1', retries[2])
         finally:
             b2.close()
 

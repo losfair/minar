@@ -24,7 +24,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 
 ## Use
 
-    minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--retries N] [--resume ID] [-p PROMPT]
+    minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume ID] [-p PROMPT]
     minar --source
 
 - `--source`: print the embedded comment-stripped, whitespace-compacted `minar.c`
@@ -34,11 +34,11 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 - `--handoff-at`: below 1 it is a fraction of the window the agent reports
   (200000 if it reports none); 1 or more is an absolute token count. When the
   last turn's context reaches it, the next message opens a new window.
-- `--retries N`: automatic retries when the agent crashes or stops with a turn
-  error (default `5`; `0` disables). Each retry waits with exponential backoff
-  (`1s, 2s, 4s, 8s, 16s`, capped at `30s`, Ctrl-C aborts immediately) and opens
-  a fresh context window via transcript handoff so long tasks can recover without
-  repeating completed tool calls.
+- Automatic recovery: when the agent crashes or stops with a turn error
+  (outage, overload, quota exhaustion), minar retries indefinitely with
+  exponential backoff (`1s → 2s → 4s → ... → 30m` cap with jitter, resetting
+  to `1s` whenever an attempt completes a tool call; Ctrl-C stops immediately)
+  and opens a fresh context window via transcript handoff.
 - `-p PROMPT`: one turn, then exit. Without it, an interactive REPL (BSD `libedit`
   line editing, UTF-8/CJK backspace, persistent `~/.minar/history`, Tab completion,
   and inline ANSI status prompt preserving native terminal scrollback):

@@ -179,7 +179,7 @@ enum { UI_IDLE, UI_WAIT, UI_THINK, UI_TEXT };
 static const Driver *drv;
 static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
-static int max_retries = 5, last_exit;
+static int last_exit, turn_tools;
 static char *sess_id, *sess_path, *digest_path, *proj_dir, *skills_dir, *hist_path, *ccwd, cwd[4096], self_bin[4096];
 #ifdef MINAR_HAS_SOURCE
 static const unsigned char minar_src[] = {
@@ -293,6 +293,7 @@ static void log_tool(const char *name, const char *in, const char *out) {
     if (ansi) fprintf(stderr, "\033[2;36m%s\033[0m \033[1;36m%s\033[0m \033[2m%.*s\033[0m\n", dot, name, (int)n, ci);
     else fprintf(stderr, "%s %s: %.*s\n", dot, name, (int)n, ci);
     logj(json_pack("{s:s,s:I,s:s,s:s,s:s}", "t", "tool", "ts", now(), "name", name, "in", ci, "out", o));
+    turn_tools++;
     free(ci), free(o);
 }
 
@@ -1004,13 +1005,13 @@ static const Driver *find_driver(const char *n) {
 
 static int turn(const char *msg) {
     char *cmsg = utf8_clean(msg);
-    int r = 2, logged_user = 0;
+    int r = 2, logged_user = 0, backoff = 0;
     steered = 0;
-    for (int attempt = 0; attempt <= max_retries; attempt++) {
+    for (int attempt = 0;; attempt++) {
         json_t *j;
         r = 0;
         if (attempt == 0) intr = 0;
-        intr_seen = last_exit = steer_eof = 0;
+        intr_seen = last_exit = steer_eof = turn_tools = 0;
         if (!ch.pid) {
             ctx = win = 0;
             if (drv->start()) {
@@ -1056,11 +1057,16 @@ static int turn(const char *msg) {
             break;
         }
         close_child();
-retry_check:;
-        int cap = logged_user ? max_retries : (max_retries ? 1 : 0);
-        if (cancelled || intr_seen || intr || last_exit == 127 || attempt >= cap) break;
-        int delay = attempt < 5 ? (1 << attempt) : 30;
-        note("retrying in %ds (%d/%d, fresh context window via handoff; Ctrl-C to stop)", delay, attempt + 1, cap);
+retry_check:
+        if (cancelled || intr_seen || intr || last_exit == 127) break;
+        if (turn_tools > 0 || text.n > 0) backoff = 0;   /* real progress resets retry count & backoff */
+        int base = backoff < 11 ? (1 << backoff) : 1800;
+        if (base > 1800) base = 1800;
+        int delay = base >= 4
+            ? base - (int)(((unsigned)now() * 2654435761u ^ (unsigned)getpid() ^ (unsigned)attempt) % (unsigned)(base / 4 + 1))
+            : base;
+        backoff++;
+        note("retrying in %ds (attempt %d, fresh context window via handoff; Ctrl-C to stop)", delay, backoff);
         if (pselect_intr(0, 0, delay) < 0) { note("retry cancelled"); break; }
     }
     free(cmsg);
@@ -1081,7 +1087,7 @@ static void status(void) {
 }
 
 static void usage(void) {
-    fputs("usage: minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--retries N] [--resume ID] [-p PROMPT]\n"
+    fputs("usage: minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume ID] [-p PROMPT]\n"
           "       minar --source\n"
           "REPL: /handoff [prompt]  /switch <driver> [model]  /status  /quit\n", stderr);
     exit(2);
@@ -1200,12 +1206,6 @@ int main(int argc, char **argv) {
         if (eq(a, "--driver")) { if (!(drv = find_driver(v))) usage(); }
         else if (eq(a, "--model")) { free(model); model = utf8_clean(v); }
         else if (eq(a, "--handoff-at")) { if (!((handoff_at = atof(v)) > 0 && handoff_at < 1e15)) usage(); }
-        else if (eq(a, "--retries")) {
-            char *e = NULL;
-            long n = strtol(v, &e, 10);
-            if (!*v || *e || n < 0 || n > 100) usage();
-            max_retries = (int)n;
-        }
         else if (eq(a, "--resume")) resume = v;
         else if (eq(a, "-p")) prompt = v;
         else usage();
