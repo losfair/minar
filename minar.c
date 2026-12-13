@@ -121,7 +121,7 @@ static struct { pid_t pid; int in; Rd rd; long id, turn_req; char *thread, *turn
 static long long ctx, win, base_in, base_cached, base_out, win_in, win_cached, win_out;
 static int need_opening;          /* 1: fresh session, 2: new context window */
 static volatile sig_atomic_t intr;
-static int intr_seen, in_turn, cancelled, streamed, last_nl = 1, ansi, waiting_dot;
+static int intr_seen, in_turn, cancelled, streamed, last_nl = 1, ansi, waiting_dot, thinking, think_nl = 1;
 static Buf text;                  /* assistant text of the current turn */
 static struct { char *id, *name, *in; } slot[SLOTS];
 
@@ -145,9 +145,29 @@ static json_int_t now(void) { return (json_int_t)time(NULL); }
 static void clear_wait(void) {
     if (waiting_dot) { fputs("\r\033[K", stderr); fflush(stderr); waiting_dot = 0; }
 }
+static void end_think(void) {
+    if (!thinking) return;
+    if (ansi) fputs("\033[0m", stderr);
+    if (!think_nl) fputc('\n', stderr);
+    fflush(stderr);
+    thinking = 0, think_nl = 1;
+}
+static void say_think(const char *s) {
+    if (!s || !*s) return;
+    clear_wait();
+    if (!last_nl) { putchar('\n'); fflush(stdout); last_nl = 1; }
+    if (!thinking) {
+        if (ansi) fputs("\033[2;3m", stderr);
+        thinking = 1;
+    }
+    fputs(s, stderr);
+    fflush(stderr);
+    think_nl = s[strlen(s) - 1] == '\n';
+}
 static void note(const char *fmt, ...) {
     va_list ap;
     clear_wait();
+    end_think();
     if (ansi) fputs("\033[2m", stderr);
     fputs("[minar] ", stderr);
     va_start(ap, fmt);
@@ -156,7 +176,7 @@ static void note(const char *fmt, ...) {
     fputs(ansi ? "\033[0m\n" : "\n", stderr);
 }
 static void say(const char *s) {
-    if (s && *s) { clear_wait(); fputs(s, stdout); fflush(stdout); last_nl = s[strlen(s) - 1] == '\n'; }
+    if (s && *s) { clear_wait(); end_think(); fputs(s, stdout); fflush(stdout); last_nl = s[strlen(s) - 1] == '\n'; }
 }
 static void add_text(const char *s) {
     if (s) { buf_add(&text, s, strlen(s)); if (!streamed) say(s); }
@@ -182,6 +202,7 @@ static void log_tool(const char *name, const char *in, const char *out) {
     char *o = clip(out ? out : "");
     if (!in) in = "";
     clear_wait();
+    end_think();
     if (!last_nl) { putchar('\n'); last_nl = 1; }
     int n = strcspn(in, "\n");
     if (ansi) fprintf(stderr, "\033[2;36m·\033[0m \033[1;36m%s\033[0m \033[2m%.*s\033[0m\n", name, n > 120 ? 120 : n, in);
@@ -540,7 +561,9 @@ static int cl_line(json_t *j) {
     json_t *c, *u;
     size_t i;
     if (eq(t, "stream_event")) {
-        if (eq(jps(j, "event.delta.type"), "text_delta")) { say(jps(j, "event.delta.text")); streamed = 1; }
+        const char *dt = jps(j, "event.delta.type");
+        if (eq(dt, "text_delta")) { say(jps(j, "event.delta.text")); streamed = 1; }
+        else if (eq(dt, "thinking_delta")) say_think(jps(j, "event.delta.thinking"));
     } else if (eq(t, "assistant")) {
         if ((u = jp(j, "message.usage")))
             ctx = jint(u, "input_tokens") + jint(u, "cache_creation_input_tokens") + jint(u, "cache_read_input_tokens");
@@ -623,6 +646,10 @@ static int cx_line(json_t *j) {
     } else if (eq(m, "item/agentMessage/delta")) {
         say(jps(j, "params.delta"));
         streamed = 1;
+    } else if (eq(m, "item/reasoning/summaryTextDelta") || eq(m, "item/reasoning/textDelta")) {
+        say_think(jps(j, "params.delta"));
+    } else if (eq(m, "item/reasoning/summaryPartAdded")) {
+        if (thinking && !think_nl) { fputc('\n', stderr); fflush(stderr); think_nl = 1; }
     } else if (eq(m, "item/completed")) {
         it = jp(j, "params.item");
         t = jps(it, "type");
@@ -689,6 +716,7 @@ static int ag_line(json_t *j) {
     k = jps(u, "sessionUpdate");
     st = jps(u, "status");
     if (eq(k, "agent_message_chunk")) add_text(jps(u, "content.text"));
+    else if (eq(k, "agent_thought_chunk")) say_think(jps(u, "content.text"));
     else if (eq(k, "usage_update")) {
         ctx = jint(u, "used");
         if (jint(u, "size")) win = jint(u, "size");
@@ -728,13 +756,14 @@ static int turn(const char *msg) {
     }
     char *full = need_opening ? opening(msg) : strdup(msg);
     logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", msg));
-    text.n = streamed = cancelled = intr = intr_seen = need_opening = 0;
-    in_turn = last_nl = 1;
+    text.n = streamed = cancelled = intr = intr_seen = need_opening = thinking = 0;
+    in_turn = last_nl = think_nl = 1;
     drv->send(full);
     free(full);
     if (ansi) { fputs("\033[2m…\033[0m", stderr); fflush(stderr); waiting_dot = 1; }
     while (!r && (j = read_msg())) { r = drv->line(j); json_decref(j); }
     clear_wait();
+    end_think();
     in_turn = 0;
     if (!last_nl) { putchar('\n'); fflush(stdout); last_nl = 1; }
     slot_flush();

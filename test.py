@@ -63,6 +63,9 @@ def claude():
         if 'BIG' in t:
             use({'type': 'tool_use', 'id': 't3', 'name': 'Bash', 'input': {'command': 'big'}})
             res('t3', 'A' * 20000 + 'B' * 20000)
+        if 'THINK' in t:
+            out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'plan: '}}})
+            out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'check claude'}}})
         delta('Hello '); delta('from claude')
         use({'type': 'text', 'text': 'Hello from claude'})
         mu = {'claude-x': {'contextWindow': WIN}, 'claude-small': {'contextWindow': 1000}} if WIN else {}
@@ -90,6 +93,10 @@ def codex():
                 out({'method': 'item/completed', 'params': {'item': {'type': 'webSearch', 'query': 'weather'}}})
             if 'MULTI' in t:
                 for x in ('First.', 'Second'): out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': x}}})
+            if 'THINK' in t:
+                out({'method': 'item/reasoning/summaryTextDelta', 'params': {'delta': 'step 1'}})
+                out({'method': 'item/reasoning/summaryPartAdded', 'params': {'summaryIndex': 1}})
+                out({'method': 'item/reasoning/summaryTextDelta', 'params': {'delta': 'step 2'}})
             for d in ('Hello ', 'from codex'): out({'method': 'item/agentMessage/delta', 'params': {'delta': d}})
             out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'Hello from codex'}}})
             out({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
@@ -125,6 +132,9 @@ def agy():
                      'rawInput': {'CommandLine': 'echo hi', 'WaitMsBeforeAsync': 500}, 'rawOutput': {'output': 'hi\n'}})
                 upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'c3', 'status': 'failed', 'name': 'search_web',
                      'rawInput': {'query': 'minar'}, 'rawOutput': 'no results'})
+            if 'THINK' in t:
+                upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'gemini '}})
+                upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'reasoning summary'}})
             for d in ('Hello ', 'from agy'):
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': d}})
             upd({'sessionUpdate': 'usage_update', 'used': n, 'size': WIN})
@@ -763,6 +773,27 @@ class T(unittest.TestCase):
         self.assertEqual(len(ps), 1)
         self.assertIn('DEPLOY_STEP', ps[0])
         self.assertTrue(ps[0].endswith('</skill>\nprod'), ps[0][-80:])
+
+    def test_reasoning_summary_all_drivers(self):
+        cases = [
+            ('claude', 'plan: check claude', 'Hello from claude'),
+            ('codex', 'step 1\nstep 2', 'Hello from codex'),
+            ('agy', 'gemini reasoning summary', 'Hello from agy'),
+        ]
+        for drv, expected_think, expected_ans in cases:
+            b = Box()
+            try:
+                r = b.run('--driver', drv, '-p', 'THINK')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), expected_ans)
+                self.assertIn(expected_think, r.stderr)
+                recs = b.records()
+                asst = [x for x in recs if x['t'] == 'assistant']
+                self.assertEqual(len(asst), 1)
+                self.assertEqual(asst[0]['text'], expected_ans)
+                self.assertNotIn(expected_think, asst[0]['text'])
+            finally:
+                b.close()
 
 
 if __name__ == '__main__':
