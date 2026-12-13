@@ -68,7 +68,6 @@ main() {
 
     tar -xzf "${TMP_DIR}/${asset}" -C "$TMP_DIR"
     local bin="${TMP_DIR}/minar-${ver}-${target}/minar"
-    [ -f "$bin" ] || bin="${TMP_DIR}/minar"
     [ -f "$bin" ] || die "archive did not contain minar binary"
 
     mkdir -p "$install_dir"

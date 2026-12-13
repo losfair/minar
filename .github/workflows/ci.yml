@@ -78,6 +78,8 @@ jobs:
     name: Build (${{ matrix.target }})
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test-plain, test-asan]
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -143,17 +145,13 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build-release.result == 'success'
     needs: [build-release, token-usage]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -162,19 +160,18 @@ jobs:
       - name: Create or update release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build-release.outputs.tag }}
           TOKEN_NOTE: ${{ needs.token-usage.outputs.release_note }}
         run: |
-          n=$(git rev-list --count HEAD)
-          ym=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m HEAD)
-          tag="v${ym}.${n}"
           cd artifacts
           sha256sum minar-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" minar-*.tar.gz SHA256SUMS.txt --clobber
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" minar-*.tar.gz SHA256SUMS.txt --clobber
           else
-            gh release create "$tag" minar-*.tar.gz SHA256SUMS.txt \
-              --title "$tag" \
+            gh release create "$TAG" minar-*.tar.gz SHA256SUMS.txt \
+              --title "$TAG" \
               --target "$GITHUB_SHA" \
               --notes "$TOKEN_NOTE" \
               --generate-notes

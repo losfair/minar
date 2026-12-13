@@ -553,7 +553,7 @@ class T(unittest.TestCase):
         self.assertTrue(pr[0].startswith('[minar] Session ') and pr[0].endswith('---\nPAR'), pr[0])
         self.assertEqual(pr[1], 'BIG CTX=5000')
         self.assertEqual(p.stdout.count('Hello from claude'), 2, p.stdout)   # streamed once, not repeated
-        self.assertIn('ctx 5000 handoff at 750000 window 1000000', p.stdout)
+        self.assertIn('ctx 5000 handoff at 750000 window 1000000', p.stderr)
         r = b.records()
         self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'host', 'host', 'assistant', 'user', 'tool', 'host', 'host', 'assistant'])
         self.assertEqual(r[0]['driver'], 'claude'); self.assertIsNone(r[0]['model']); self.assertEqual(r[0]['cwd'], b.cwd)
@@ -596,7 +596,7 @@ class T(unittest.TestCase):
         self.assertTrue(all(m['error']['code'] == -32601 and 'method' not in m for m in rev))
         self.assertTrue(all(m['params']['threadId'] == 'th-1' for m in msgs if m.get('method') == 'turn/start'))
         self.assertEqual(p.stdout.count('Hello from codex'), 2, p.stdout)
-        self.assertIn('ctx 777 handoff at 750000 window 1000000', p.stdout)
+        self.assertIn('ctx 777 handoff at 750000 window 1000000', p.stderr)
         r = b.records()
         self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'host', 'host', 'assistant', 'user', 'tool', 'tool', 'host', 'host', 'assistant'])
         self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('Bash', 'ls', 'file.txt\n'))
@@ -625,7 +625,7 @@ class T(unittest.TestCase):
         other = [m for m in msgs if m.get('id') == 501]
         self.assertTrue(len(other) == 2 and all(m['error']['code'] == -32601 for m in other))
         self.assertEqual(p.stdout.count('Hello from agy'), 2, p.stdout)
-        self.assertIn('ctx 4242 handoff at 750000 window 1000000', p.stdout)
+        self.assertIn('ctx 4242 handoff at 750000 window 1000000', p.stderr)
         r = b.records()
         self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'host', 'host', 'assistant', 'user', 'tool', 'host', 'host', 'assistant'])
         self.assertEqual(r[0]['model'], 'gem-9')
@@ -722,8 +722,8 @@ class T(unittest.TestCase):
             self.assertEqual(len(pr), 1)
             self.assertTrue(pr[0].startswith('[minar] New context window for session ' + sid) and pr[0].endswith('---\n' + want))
         self.assertEqual(len(b.events(ev='eof')), 3)
-        self.assertIn('driver codex model m1', p.stdout)
-        self.assertIn('session ' + sid, p.stdout)
+        self.assertIn('driver codex model m1', p.stderr)
+        self.assertIn('session ' + sid, p.stderr)
         meta = [r for r in b.records() if r['t'] == 'meta']
         self.assertEqual([(m['driver'], m['model']) for m in meta], [('claude', None), ('claude', None), ('codex', 'm1')])
         self.assertNotIn('NOT_SENT', ''.join(b.prompts()))
@@ -772,7 +772,7 @@ class T(unittest.TestCase):
 
     # --- memory and skills pointers ---
 
-    def test_memory_and_skills_prompt(self):
+    def test_opening_prompt_paths(self):
         # Bitter Lesson: opening points at digest/projects/skills without reading or injecting them
         os.makedirs(self.b.minar, exist_ok=True)
         with open(os.path.join(self.b.minar, 'digest.md'), 'w') as f:
@@ -880,8 +880,8 @@ class T(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('unknown command: /unknown', r.stderr)
         self.assertIn('unknown command: /handof', r.stderr)
-        self.assertIn('handoff at 75% window (pending)', r.stdout)
-        self.assertIn('tokens input 0 cached 0 output 0', r.stdout)
+        self.assertIn('handoff at 75% window (pending)', r.stderr)
+        self.assertIn('tokens input 0 cached 0 output 0', r.stderr)
         # Only 'hello' should reach the agent
         self.assertEqual(len(self.b.prompts()), 1)
         self.assertTrue(self.b.prompts()[0].endswith('---\nhello'))
@@ -973,8 +973,8 @@ class T(unittest.TestCase):
         ))
         assert_clean(r.stderr)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f'cwd {self.b.cwd}', r.stdout)
-        tok_lines = [l for l in r.stdout.splitlines() if l.startswith('tokens ')]
+        self.assertIn(f'cwd {self.b.cwd}', r.stderr)
+        tok_lines = [l for l in r.stderr.splitlines() if l.startswith('tokens ')]
         self.assertEqual(tok_lines, [
             'tokens input 700 cached 400 output 17',
             'tokens input 2100 cached 1200 output 34',
@@ -982,7 +982,7 @@ class T(unittest.TestCase):
             'tokens input 3050 cached 1800 output 68',
         ], tok_lines)
 
-    def test_unknown_skill_slash_rejected(self):
+    def test_unknown_slash_word_rejected(self):
         r = self.b.run(stdin='/deploy\nuse deploy skill\n/quit\n')
         assert_clean(r.stderr)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1669,13 +1669,13 @@ class T(unittest.TestCase):
             r = b.run(stdin=inp)
             assert_clean(r.stderr)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn('title 修复 登录超时', r.stdout)
+            self.assertIn('title 修复 登录超时', r.stderr)
             self.assertIn('too soon to retitle', r.stdout)
             self.assertIn('"title":"' + ('一二三四五六七八九十' * 3) + '"', r.stdout)
             self.assertNotIn('\x1b]0;bad', r.stdout)
             self.assertIn('title change limit reached', r.stdout)
             self.assertIn('user set this title', r.stdout)
-            self.assertIn('title 手动标题', r.stdout)
+            self.assertIn('title 手动标题', r.stderr)
             # Handoff window header carried the current title
             p_ho = [p for p in b.prompts() if 'after handoff' in p][0]
             self.assertIn('New context window for session', p_ho)
@@ -1686,7 +1686,7 @@ class T(unittest.TestCase):
             r2 = b.run('--resume', sid, stdin='/status\nSET_TITLE:重启后想改\n/quit\n')
             assert_clean(r2.stderr)
             self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertIn('title 手动标题', r2.stdout)
+            self.assertIn('title 手动标题', r2.stderr)
             self.assertIn('user set this title', r2.stdout)
         finally:
             b.close()
@@ -2026,6 +2026,13 @@ class T(unittest.TestCase):
                 m_bg = re.search(r'pid (\d+), log: ([^\]]+)', tmsgs[0])
                 self.assertIsNotNone(m_bg, tmsgs[0])
                 bg_pid, bg_log = int(m_bg.group(1)), m_bg.group(2)
+                # Direct SIGTERM to the reported bg_pid must terminate the backgrounded process group
+                os.kill(bg_pid, signal.SIGTERM)
+                deadline = time.time() + 3.0
+                while time.time() < deadline:
+                    try: os.kill(bg_pid, 0)
+                    except ProcessLookupError: break
+                    time.sleep(0.05)
                 um = [m['content'] for m in reqs[1][1]['messages'] if m['role'] == 'user']
                 self.assertEqual(um[-1], 'pivot now')
             finally:
@@ -2036,6 +2043,268 @@ class T(unittest.TestCase):
                     try: os.unlink(bg_log)
                     except OSError: pass
                 b5.close()
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_audit4_fb64806_fixes(self):
+        # Regression suite for fb64806 audit: P1-A bg daemon hang, P2-1/P3-3 >2 MiB tail & NUL,
+        # P2-2 Ctrl-C parallel tool_calls, P2-3/P2-4 reasoning_details signature, P2-5 call size limit,
+        # P2-6/S1 limit() WIN_FALLBACK mid-turn handoff, P2-7 transient 503 same-window retry,
+        # P3-1/P3-2/P3-11 tool_calls without index + data: without space + args-only LSan leak,
+        # and P3-4 thinking->tool newline separation on codex/agy.
+        import http.server, threading
+        reqs = []
+        mode = {'kind': '', 'n': 0}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                ln = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(ln).decode('utf-8'))
+                reqs.append(body)
+                mode['n'] += 1
+                n = mode['n']
+                k = mode['kind']
+                if k == 'retry503' and n == 2:
+                    self.send_response(503); self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"upstream overloaded"}}')
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                def ev(obj, sp=True):
+                    pfx = 'data: ' if sp else 'data:'
+                    self.wfile.write((pfx + json.dumps(obj) + '\n\n').encode('utf-8'))
+                    self.wfile.flush()
+                done_cmd = f'printf "%s" "ok" | "{MINAR}" call post && printf "%s" "fin" | "{MINAR}" call done'
+                if k == 'bg_daemon':
+                    if n == 1:
+                        cmd = 'sleep 8 >/dev/null 2>&1 & echo bg-started'
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'd1', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
+                    elif n == 2:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'd2', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': done_cmd})}}]}}]})
+                    else:
+                        ev({'choices': [{'delta': {'content': 'end'}}]})
+                    ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                elif k == 'big_tail_nul':
+                    if n == 1:
+                        py = "import sys; sys.stdout.buffer.write(b'HEAD\\x00MID\\n' + b'X'*2300000 + b'\\nFINAL_ERROR_LINE\\n'); sys.exit(3)"
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'b1', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': f'python3 -c "{py}"'})}}]}}]})
+                    elif n == 2:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'b2', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': done_cmd})}}]}}]})
+                    else:
+                        ev({'choices': [{'delta': {'content': 'end'}}]})
+                    ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                elif k == 'sig_compat_leak':
+                    if n == 1:
+                        # P3-2 data: without space + P2-3 signature on 2nd chunk + P3-1 parallel tool_calls without index
+                        ev({'choices': [{'delta': {'reasoning_details': [{'type': 'reasoning.text', 'text': 'part1 ', 'index': 0}]}}]}, sp=False)
+                        ev({'choices': [{'delta': {'reasoning_details': [{'type': 'reasoning.text', 'text': 'part2', 'signature': 'sig-abc', 'index': 0}]}}]}, sp=False)
+                        ev({'choices': [{'delta': {'tool_calls': [
+                            {'id': 'p0', 'type': 'function', 'function': {'name': 'Bash', 'arguments': '{"command":"echo p0-out"}'}},
+                            {'id': 'p1', 'type': 'function', 'function': {'name': 'Bash', 'arguments': '{"command":"echo p1-out"}'}},
+                        ]}}]}, sp=False)
+                    elif n == 2:
+                        # P3-11 malformed tool_call with arguments only (must not leak under ASan/LSan)
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '{"command":"true"}'}}]}}]})
+                    elif n == 3:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'p2', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': done_cmd})}}]}}]})
+                    else:
+                        ev({'choices': [{'delta': {'content': 'end'}}]})
+                    ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                elif k == 'mid_ho_default':
+                    if n == 1:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'm1', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': '{"command":"echo s1"}'}}]}}]})
+                        ev({'choices': [], 'usage': {'prompt_tokens': 150000, 'completion_tokens': 5}})
+                    elif n == 2:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'm2', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': done_cmd})}}]}}]})
+                        ev({'choices': [], 'usage': {'prompt_tokens': 200, 'completion_tokens': 5}})
+                    else:
+                        ev({'choices': [{'delta': {'content': 'end'}}]})
+                        ev({'choices': [], 'usage': {'prompt_tokens': 250, 'completion_tokens': 5}})
+                elif k == 'retry503':
+                    if n == 1:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'r1', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': '{"command":"echo step-before-503"}'}}]}}]})
+                    elif n == 3:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'r2', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': done_cmd})}}]}}]})
+                    else:
+                        ev({'choices': [{'delta': {'content': 'end'}}]})
+                    ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                elif k == 'intr_par':
+                    if n == 1:
+                        ev({'choices': [{'delta': {'tool_calls': [
+                            {'index': 0, 'id': 'ip0', 'type': 'function', 'function': {'name': 'Bash', 'arguments': '{"command":"echo intr-ready && sleep 10"}'}},
+                            {'index': 1, 'id': 'ip1', 'type': 'function', 'function': {'name': 'Bash', 'arguments': '{"command":"echo never1"}'}},
+                            {'index': 2, 'id': 'ip2', 'type': 'function', 'function': {'name': 'Bash', 'arguments': '{"command":"echo never2"}'}},
+                        ]}}]})
+                    elif n == 2:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'ip3', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': done_cmd})}}]}}]})
+                    else:
+                        ev({'choices': [{'delta': {'content': 'end'}}]})
+                    ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                elif k == 'post_limit':
+                    if n == 1:
+                        cmd = (
+                            f'python3 -c "import sys; sys.stdout.write(\'A\'*300000)" | "{MINAR}" call post; echo rc1=$?; '
+                            f'python3 -c "import sys; sys.stdout.write(\'\\"\'*200000)" | "{MINAR}" call post; echo rc2=$?; '
+                            f'{done_cmd}'
+                        )
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'pl1', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
+                    else:
+                        ev({'choices': [{'delta': {'content': 'end'}}]})
+                    ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                self.wfile.write(b'data: [DONE]\n\n')
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f'http://127.0.0.1:{srv.server_address[1]}/v1'
+        try:
+            # 1. P1-A: background daemon in Bash must not hang
+            reqs.clear(); mode.update(kind='bg_daemon', n=0)
+            b = Box(OPENAI_BASE_URL=base)
+            try:
+                t0 = time.time()
+                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'bg')
+                dt = time.time() - t0
+                assert_clean(r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertLess(dt, 4.0, f'bg daemon hung ({dt:.2f}s)')
+                self.assertIn('bg-started', [m['content'] for m in reqs[1]['messages'] if m['role'] == 'tool'][0])
+            finally: b.close()
+
+            # 2. P2-1 + P3-3: >2 MiB output with embedded NUL keeps FINAL_ERROR_LINE and [exit 3]
+            reqs.clear(); mode.update(kind='big_tail_nul', n=0)
+            b = Box(OPENAI_BASE_URL=base)
+            try:
+                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'big')
+                assert_clean(r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                tout = [m['content'] for m in reqs[1]['messages'] if m['role'] == 'tool'][0]
+                self.assertIn('HEAD MID', tout)
+                self.assertIn('FINAL_ERROR_LINE', tout)
+                self.assertIn('[exit 3]', tout)
+            finally: b.close()
+
+            # 3. P2-3 + P3-1 + P3-2 + P3-11: signature preserved, data: without space, parallel tool_calls without index, no leak
+            reqs.clear(); mode.update(kind='sig_compat_leak', n=0)
+            b = Box(OPENAI_BASE_URL=base)
+            try:
+                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'compat')
+                assert_clean(r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                asst = [m for m in reqs[1]['messages'] if m['role'] == 'assistant'][0]
+                self.assertEqual(asst['reasoning_details'],
+                                 [{'type': 'reasoning.text', 'text': 'part1 part2', 'signature': 'sig-abc', 'index': 0}])
+                touts = [m['content'].strip() for m in reqs[1]['messages'] if m['role'] == 'tool']
+                self.assertEqual(touts, ['p0-out', 'p1-out'])
+            finally: b.close()
+
+            # 4. P2-6 + S1: default --handoff-at 0.75 triggers mid-turn handoff at 150k on openai
+            reqs.clear(); mode.update(kind='mid_ho_default', n=0)
+            b = Box(OPENAI_BASE_URL=base)
+            try:
+                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'midho')
+                assert_clean(r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('ctx 150000 >= 150000 mid-turn; rotating window', r.stderr)
+                self.assertEqual(len(reqs[1]['messages']), 2)
+            finally: b.close()
+
+            # 5. P2-7: transient HTTP 503 retries in same window without dropping oa_msgs
+            reqs.clear(); mode.update(kind='retry503', n=0)
+            b = Box(OPENAI_BASE_URL=base)
+            try:
+                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'r503')
+                assert_clean(r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('same window', r.stderr)
+                self.assertEqual([m['role'] for m in reqs[2]['messages']], ['system', 'user', 'assistant', 'tool'])
+                self.assertIn('step-before-503', reqs[2]['messages'][3]['content'])
+            finally: b.close()
+
+            # 6. P2-5: minar call post oversized / escaped-oversized fails with body too large
+            reqs.clear(); mode.update(kind='post_limit', n=0)
+            b = Box(OPENAI_BASE_URL=base)
+            try:
+                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'lim')
+                assert_clean(r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                tout = [m['content'] for m in reqs[1]['messages'] if m['role'] == 'tool'][0]
+                self.assertIn('rc1=1', tout)
+                self.assertIn('rc2=1', tout)
+                self.assertEqual(tout.count('body too large'), 2, tout)
+                self.assertEqual(r.stdout.strip(), 'ok')
+            finally: b.close()
+
+            # 7. P2-2: Ctrl-C during parallel tool_calls still records replies for all tool_call_ids
+            import pty, select
+            reqs.clear(); mode.update(kind='intr_par', n=0)
+            b = Box(OPENAI_BASE_URL=base)
+            try:
+                master, slave = pty.openpty()
+                proc = subprocess.Popen([MINAR, '--driver', 'openai', '--model', 'm'],
+                                        stdin=slave, stdout=slave, stderr=slave, env=dict(b.env, TERM='xterm'),
+                                        cwd=b.cwd, close_fds=True)
+                os.close(slave)
+                buf = bytearray()
+                def drain(wait_for=None, timeout=5.0, since=0):
+                    end = time.time() + timeout
+                    while time.time() < end:
+                        rr, _, _ = select.select([master], [], [], 0.05)
+                        if rr:
+                            try:
+                                c = os.read(master, 4096)
+                                if not c: break
+                                buf.extend(c)
+                            except OSError: break
+                        if wait_for and wait_for in buf[since:]: return True
+                    return wait_for is None or wait_for in buf[since:]
+                try:
+                    self.assertTrue(drain(b'[openai]'))
+                    time.sleep(0.1); drain(timeout=0.05)
+                    os.write(master, b'run par\r')
+                    self.assertTrue(drain(b'echo intr-ready'))
+                    time.sleep(0.25)
+                    p_mark = len(buf)
+                    proc.send_signal(signal.SIGINT)
+                    self.assertTrue(drain(b'interrupting', since=p_mark), buf.decode('utf-8', 'replace'))
+                    self.assertTrue(drain('❯'.encode('utf-8'), since=buf.rfind(b'interrupting')), buf.decode('utf-8', 'replace'))
+                    os.write(master, b'continue\r')
+                    self.assertTrue(drain(b'done: fin'), buf.decode('utf-8', 'replace'))
+                    self.assertTrue(drain('❯'.encode('utf-8'), since=buf.rfind(b'done: fin')), buf.decode('utf-8', 'replace'))
+                    os.write(master, b'/quit\r')
+                    drain(timeout=3.0)
+                    proc.wait(timeout=10)
+                finally:
+                    os.close(master)
+                    if proc.poll() is None: proc.kill(); proc.wait()
+                self.assertEqual(proc.returncode, 0, buf.decode('utf-8', 'replace'))
+                self.assertEqual([m['role'] for m in reqs[1]['messages']],
+                                 ['system', 'user', 'assistant', 'tool', 'tool', 'tool', 'user'])
+                self.assertEqual([m['tool_call_id'] for m in reqs[1]['messages'] if m['role'] == 'tool'],
+                                 ['ip0', 'ip1', 'ip2'])
+            finally: b.close()
+
+            # 8. P3-4: codex/agy thinking followed by tool call starts tool on its own line
+            for drv in ('codex', 'agy'):
+                b = Box()
+                try:
+                    r = b.run('--driver', drv, '-p', 'THINK TOOL')
+                    assert_clean(r.stderr)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertNotRegex(r.stderr, r'[^\n][·*] Bash')
+                finally: b.close()
         finally:
             srv.shutdown(); srv.server_close()
 
