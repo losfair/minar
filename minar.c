@@ -660,10 +660,11 @@ static json_t *host_dispatch(json_t *req) {
     const char *tx = json_string_value(arg);
     if (!tool || !*tool) return json_pack("{s:b,s:s}", "ok", 0, "error", "missing tool");
     if (eq(tool, "status"))
-        return json_pack("{s:b,s:s,s:s,s:s,s:s,s:s?,s:I,s:I,s:I,s:{s:I,s:I,s:I}}",
-                         "ok", 1, "tool", "status", "session", sess_id, "transcript", sess_path,
-                         "driver", drv->name, "model", model, "ctx", (json_int_t)ctx,
-                         "window", (json_int_t)win, "handoff_at", (json_int_t)limit(),
+        return json_pack("{s:b,s:s,s:s,s:s,s:s,s:s,s:s?,s:I,s:I,s:I,s:{s:I,s:I,s:I}}",
+                         "ok", 1, "tool", "status", "session", sess_id, "cwd", ccwd,
+                         "transcript", sess_path, "driver", drv->name, "model", model,
+                         "ctx", (json_int_t)ctx, "window", (json_int_t)win,
+                         "handoff_at", (json_int_t)limit(),
                          "tokens", "input", (json_int_t)(base_in + win_in),
                          "cached", (json_int_t)(base_cached + win_cached),
                          "output", (json_int_t)(base_out + win_out));
@@ -1294,8 +1295,8 @@ retry_check:
 
 static void status(void) {
     ui_mode(UI_IDLE);
-    printf("session %s\ntranscript %s\ndriver %s model %s pid %d\n",
-           sess_id, sess_path, drv->name, model ? model : "(default)", (int)ch.pid);
+    printf("session %s\ncwd %s\ntranscript %s\ndriver %s model %s pid %d\n",
+           sess_id, ccwd, sess_path, drv->name, model ? model : "(default)", (int)ch.pid);
     if (handoff_at < 1.0 && !win)
         printf("ctx %lld handoff at %.0f%% window (pending)\n", ctx, handoff_at * 100.0);
     else

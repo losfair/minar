@@ -74,7 +74,7 @@ def claude():
                  'modelUsage': mu})
         if 'HOST_EVENTS' in t:
             r_st = emit('status')
-            assert r_st.returncode == 0 and '"driver":"claude"' in r_st.stdout, r_st.stdout
+            assert r_st.returncode == 0 and '"driver":"claude"' in r_st.stdout and '"cwd":' in r_st.stdout, r_st.stdout
             r_bad = emit('need_human')
             assert r_bad.returncode == 1 and '"ok":false' in r_bad.stdout, (r_bad.returncode, r_bad.stdout)
             r_unk = emit('don', 'typo')
@@ -934,6 +934,7 @@ class T(unittest.TestCase):
         ))
         assert_clean(r.stderr)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f'cwd {self.b.cwd}', r.stdout)
         tok_lines = [l for l in r.stdout.splitlines() if l.startswith('tokens ')]
         self.assertEqual(tok_lines, [
             'tokens input 700 cached 400 output 17',
