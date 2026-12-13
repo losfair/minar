@@ -3,6 +3,7 @@
  * cc -std=c11 -O2 -Wall -Wextra -o minar minar.c -ljansson -ledit */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
+#include <mach-o/dyld.h>
 #endif
 #define _XOPEN_SOURCE 700
 #include <dirent.h>
@@ -17,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -191,7 +193,7 @@ enum { EV_NONE, EV_DONE, EV_NEED_HUMAN };
 static const Driver *drv;
 static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
-static int last_exit, turn_tools, host_fd = -1, turn_ev, want_handoff;
+static int last_exit, turn_tools, host_fd = -1, lock_fd = -1, turn_ev, want_handoff;
 static int title_manual, title_changes, title_turn, user_turns;
 static char *sess_id, *sess_path, *sess_title, *digest_path, *proj_dir, *skills_dir, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
 #ifdef MINAR_HAS_SOURCE
@@ -209,7 +211,7 @@ static struct {
 static long long ctx, win, base_in, base_cached, base_out, win_in, win_cached, win_out;
 static int need_opening;          /* 1: fresh session, 2: new context window */
 static volatile sig_atomic_t intr, ch_pgid;
-static int intr_seen, in_turn, streamed, steered, ansi, can_steer, steer_eof, one_shot;
+static int intr_seen, in_turn, mid_ho, streamed, steered, ansi, can_steer, steer_eof, one_shot;
 static int ui_st = UI_IDLE, ui_nl = 1;
 static Buf text;
 static Rd steer_rd = {.fd = 0};
@@ -231,7 +233,10 @@ static json_t *jp(json_t *j, const char *path) {
     return j;
 }
 static const char *jps(json_t *j, const char *p) { return json_string_value(jp(j, p)); }
-static long long jint(json_t *j, const char *p) { return json_integer_value(jp(j, p)); }
+static long long jint(json_t *j, const char *p) {
+    long long v = json_integer_value(jp(j, p));
+    return v < 0 ? 0 : v > (1LL << 50) ? (1LL << 50) : v;
+}
 static json_int_t now(void) { return (json_int_t)time(NULL); }
 
 static void ui_mode(int m) {
@@ -564,7 +569,7 @@ static int pselect_intr(int want_child, int want_stdin, int timeout_sec) {
         FD_ZERO(&rfds);
         int nfds = 0;
         if (want_child) { FD_SET(ch.rd.fd, &rfds); nfds = ch.rd.fd + 1; }
-        if (want_child && host_fd >= 0) { FD_SET(host_fd, &rfds); if (host_fd + 1 > nfds) nfds = host_fd + 1; }
+        if (in_turn && host_fd >= 0) { FD_SET(host_fd, &rfds); if (host_fd + 1 > nfds) nfds = host_fd + 1; }
         if (want_stdin) { FD_SET(0, &rfds); if (!nfds) nfds = 1; }
         int pr = pselect(nfds, nfds ? &rfds : NULL, NULL, NULL, tp, &old);
         if (pr < 0) {
@@ -574,7 +579,7 @@ static int pselect_intr(int want_child, int want_stdin, int timeout_sec) {
         }
         int mask = (want_child && FD_ISSET(ch.rd.fd, &rfds) ? 1 : 0)
                  | (want_stdin && FD_ISSET(0, &rfds) ? 2 : 0)
-                 | (want_child && host_fd >= 0 && FD_ISSET(host_fd, &rfds) ? 4 : 0);
+                 | (in_turn && host_fd >= 0 && FD_ISSET(host_fd, &rfds) ? 4 : 0);
         sigprocmask(SIG_SETMASK, &old, NULL);
         return mask;
     }
@@ -938,19 +943,21 @@ static void rpc_out(json_int_t id, const char *method, json_t *params) {
 static long rpc_send(const char *method, json_t *params) { rpc_out(++ch.id, method, params); return ch.id; }
 
 static void reverse(json_t *j) {
-    json_t *m, *o, *opts = jp(j, "params.options");
+    json_t *id = json_object_get(j, "id"), *m, *o, *opts = jp(j, "params.options");
     const char *pick = NULL;
     size_t i;
+    if (!id || (!json_is_integer(id) && (!json_is_string(id) || strlen(json_string_value(id)) > 128))) return;
     if (drv == AGY && eq(json_string_value(json_object_get(j, "method")), "session/request_permission")) {
         json_array_foreach(opts, i, o) {
             const char *k = json_string_value(json_object_get(o, "kind"));
             if (k && !strncmp(k, "allow", 5)) { pick = json_string_value(json_object_get(o, "optionId")); break; }
         }
         if (!pick) pick = jps(json_array_get(opts, 0), "optionId");
-        m = json_pack("{s:O,s:{s:{s:s,s:s?}}}", "id", json_object_get(j, "id"), "result", "outcome",
+        if (pick && strlen(pick) > 128) pick = NULL;
+        m = json_pack("{s:O,s:{s:{s:s,s:s?}}}", "id", id, "result", "outcome",
                       "outcome", "selected", "optionId", pick);
     } else
-        m = json_pack("{s:O,s:{s:i,s:s}}", "id", json_object_get(j, "id"), "error", "code", -32601,
+        m = json_pack("{s:O,s:{s:i,s:s}}", "id", id, "error", "code", -32601,
                       "message", "Method not found");
     if (drv == AGY) json_object_set_new(m, "jsonrpc", json_string("2.0"));
     send_json(m);
@@ -1060,12 +1067,12 @@ static int cl_line(json_t *j) {
         json_object_foreach(json_object_get(j, "modelUsage"), k, u)
             if (jint(u, "contextWindow") > w) w = jint(u, "contextWindow");
         if (w) win = w;
-        if (json_is_true(json_object_get(j, "is_error")) && !intr_seen && !eq(jps(j, "terminal_reason"), "aborted_tools")) {
+        if (json_is_true(json_object_get(j, "is_error")) && !intr_seen && !mid_ho && !eq(jps(j, "terminal_reason"), "aborted_tools")) {
             const char *r = jps(j, "result");
             note("claude error: %s", r ? r : jps(j, "subtype") ? jps(j, "subtype") : "?");
             return 2;
         }
-        if (!intr_seen && (jint(j, "queued_turn_count") > 0 || !cl_uuid_seen(j))) return 0;
+        if (!intr_seen && !mid_ho && (jint(j, "queued_turn_count") > 0 || !cl_uuid_seen(j))) return 0;
         return 1;
     }
     return 0;
@@ -1176,13 +1183,13 @@ static int cx_line(json_t *j) {
         win_out = jint(j, "params.tokenUsage.total.outputTokens");
         if (jint(j, "params.tokenUsage.modelContextWindow")) win = jint(j, "params.tokenUsage.modelContextWindow");
     } else if (eq(m, "turn/completed")) {
-        if (eq(jps(j, "params.turn.status"), "failed")) {
+        if (eq(jps(j, "params.turn.status"), "failed") && !mid_ho) {
             s = jps(j, "params.turn.error.message");
             note("codex turn failed: %s", s ? s : "?");
             return 2;
         }
-        if (ch.steer_req) { ch.turn_done = 1; return 0; }
-        return cx_flush(1) ? 0 : 1;
+        if (ch.steer_req && !mid_ho) { ch.turn_done = 1; return 0; }
+        return !mid_ho && cx_flush(1) ? 0 : 1;
     } else if (eq(m, "error") && (s = jps(j, "params.error.message")))
         note("codex: %s", s);
     return 0;
@@ -1276,10 +1283,10 @@ static int turn(const char *msg) {
         json_t *j;
         r = 0;
         if (attempt == 0) intr = 0;
-        intr_seen = last_exit = steer_eof = turn_tools = 0;
+        intr_seen = mid_ho = last_exit = steer_eof = turn_tools = 0;
         turn_ev = EV_NONE, want_handoff = 0;
         if (!ch.pid) {
-            ctx = win = 0;
+            ctx = 0;
             if (drv->start()) {
                 note("failed to start %s", drv->name);
                 close_child();
@@ -1305,13 +1312,34 @@ static int turn(const char *msg) {
         drv->send(full);
         free(full);
         ui_mode(UI_WAIT);
-        while (!r && (j = read_msg())) { r = drv->line(j); json_decref(j); }
+        while (!r && (j = read_msg())) {
+            r = drv->line(j);
+            json_decref(j);
+            long long mlim = (win || handoff_at >= 1.0) ? limit() : (long long)(1000000 * handoff_at);
+            if (!r && !mid_ho && !intr_seen && turn_ev != EV_DONE && ctx >= mlim) {
+                mid_ho = 1;
+                note("ctx %lld >= %lld mid-turn; rotating window", ctx, mlim);
+                drv->cancel();
+            }
+        }
         ui_mode(UI_IDLE);
         in_turn = 0;
         slot_flush();
         if (!r) { note("%s exited", drv->name); close_child(); r = 2; }
         if (r == 1 || text.n)
             logj(json_pack("{s:s,s:I,s:s,s:I}", "t", "assistant", "ts", now(), "text", text.n ? text.p : "", "ctx", (json_int_t)ctx));
+        if (mid_ho && !intr_seen && !intr) {
+            close_child();
+            if (turn_ev == EV_DONE) { rc = 0; break; }
+            backoff = nudges = 0;
+            Buf hb = {0};
+            buf_fmt(&hb, "[minar] Context window reached limit mid-turn; rotated to a fresh window. "
+                         "Read the transcript tail (and earlier user requests/decisions to avoid drift) "
+                         "and continue without repeating done work%s%s",
+                    steered ? "." : ":\n", steered ? "" : cmsg);
+            next = hb.p;
+            continue;
+        }
         if (r == 1) {
             backoff = 0;
             if (ch.pid && (want_handoff || ctx >= limit())) {
@@ -1467,50 +1495,70 @@ static char **complete(const char *t, int start, int end) {
     return rl_completion_matches(t, comp_gen);
 }
 
-static void resume_load_state(const char *path, int show) {
-    int fd = open(path, O_RDONLY);
+/* Scan a JSONL transcript.
+ * Preview mode (label_out != NULL): fast-skip tool/assistant lines, return cleaned label & latest cwd.
+ * Resume mode (label_out == NULL): restore user_turns/title state, optionally replay to stderr. */
+static void scan_transcript(const char *path, int show, char **label_out, char **cwd_out) {
+    int fd = open(path, O_RDONLY), preview = label_out != NULL;
     if (fd < 0) return;
     Rd rd = {.fd = fd};
-    char *l;
+    char *l, *title = NULL, *first = NULL, *scwd = NULL;
+    int manual = 0, changes = 0, turns = 0, tturn = 0;
     while (rd_line(&rd, &l) > 0) {
+        if (preview && (!strncmp(l, "{\"t\":\"tool\"", 11) || !strncmp(l, "{\"t\":\"assistant\"", 16))) continue;
         json_t *j = json_loads(l, 0, NULL);
         if (!j) continue;
         const char *t = jps(j, "t");
-        if (eq(t, "user")) {
-            user_turns++;
+        if (eq(t, "meta")) {
+            const char *c = jps(j, "cwd");
+            if (preview && c && *c) { free(scwd); scwd = strdup(c); }
+        } else if (eq(t, "user")) {
+            turns++;
             const char *s = jps(j, "text");
-            if (show && s && *s) {
+            if (preview && !first && s && *s) first = clean_title(s);
+            if (!preview && show && s && *s) {
                 if (ansi) fprintf(stderr, "\n\033[1;36m%s\033[0m %s\n", MB_CUR_MAX > 1 ? "❯" : ">", s);
                 else fprintf(stderr, "\n> %s\n", s);
             }
-        } else if (eq(t, "tool")) {
+        } else if (!preview && show && eq(t, "tool")) {
             const char *name = jps(j, "name"), *in = jps(j, "in");
-            if (show && name) show_tool(name, in ? in : "");
-        } else if (eq(t, "assistant")) {
+            if (name) show_tool(name, in ? in : "");
+        } else if (!preview && show && eq(t, "assistant")) {
             const char *s = jps(j, "text");
-            if (show && s && *s) fprintf(stderr, "%s%s", s, s[strlen(s) - 1] == '\n' ? "" : "\n");
+            if (s && *s) fprintf(stderr, "%s%s", s, s[strlen(s) - 1] == '\n' ? "" : "\n");
         } else if (eq(t, "title")) {
             const char *s = jps(j, "title");
-            if (s && *s) {
-                free(sess_title); sess_title = strdup(s); title_manual = 1; title_turn = user_turns;
-                if (show) note("title: %s", s);
-            }
+            char *ct = s && *s ? clean_title(s) : NULL;
+            if (ct && *ct) {
+                free(title); title = ct; manual = 1; tturn = turns;
+                if (!preview && show) note("title: %s", title);
+            } else free(ct);
         } else if (eq(t, "host")) {
             const char *tool = jps(j, "tool"), *s = jps(j, "arg");
-            if (eq(tool, "title") && s && *s && !title_manual) {
-                if (sess_title && !eq(sess_title, s)) title_changes++;
-                free(sess_title);
-                sess_title = strdup(s);
-                title_turn = user_turns;
+            if (eq(tool, "title") && s && *s && !manual) {
+                char *ct = clean_title(s);
+                if (*ct) {
+                    if (title && !eq(title, ct)) changes++;
+                    free(title); title = ct; tturn = turns;
+                } else free(ct);
             }
-            if (show && tool) note("%s%s%s", tool, s && *s ? ": " : "", s && *s ? s : "");
+            if (!preview && show && tool) note("%s%s%s", tool, s && *s ? ": " : "", s && *s ? s : "");
         }
         json_decref(j);
     }
     free(rd.b);
     close(fd);
-    if (show) fflush(stderr);
-    set_term_title();
+    if (preview) {
+        *label_out = title ? title : first;
+        if (title) free(first);
+        if (cwd_out) *cwd_out = scwd; else free(scwd);
+    } else {
+        free(first), free(scwd), free(sess_title);
+        sess_title = title;
+        title_manual = manual, title_changes = changes, title_turn = tturn, user_turns = turns;
+        if (show) fflush(stderr);
+        set_term_title();
+    }
 }
 
 typedef struct { char *id, *label, *scwd; time_t mt; } SessEntry;
@@ -1521,35 +1569,29 @@ static int cmp_sess(const void *a, const void *b) {
     return strcmp(y->id, x->id);
 }
 
-static void session_preview(const char *path, char **label_out, char **cwd_out) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return;
-    Rd rd = {.fd = fd};
-    char *l, *title = NULL, *first = NULL, *scwd = NULL;
-    while (rd_line(&rd, &l) > 0) {
-        json_t *j = json_loads(l, 0, NULL);
-        if (!j) continue;
-        const char *t = jps(j, "t");
-        if (eq(t, "meta")) {
-            const char *c = jps(j, "cwd");
-            if (c && *c) { free(scwd); scwd = strdup(c); }
-        } else if (eq(t, "user") && !first) {
-            const char *u = jps(j, "text");
-            if (u && *u) first = clean_title(u);
-        } else if (eq(t, "title")) {
-            const char *s = jps(j, "title");
-            if (s && *s) { free(title); title = strdup(s); }
-        } else if (eq(t, "host") && eq(jps(j, "tool"), "title")) {
-            const char *s = jps(j, "arg");
-            if (s && *s) { free(title); title = strdup(s); }
-        }
-        json_decref(j);
+static int sess_lock(const char *path, int create) {
+    int fd = open(path, create ? (O_RDWR | O_CREAT) : O_RDWR, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "minar: %s %s: %s\n", create ? "cannot open" : "no session", path, strerror(errno));
+        return -1;
     }
-    free(rd.b);
-    close(fd);
-    *label_out = title ? title : first;
-    if (title) free(first);
-    *cwd_out = scwd;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    while (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        if (errno == EINTR) continue;
+        fprintf(stderr, "minar: session %s is already locked by another process\n", sess_id);
+        close(fd);
+        return -1;
+    }
+    lock_fd = fd;
+    return 0;
+}
+
+static void sess_unlock(void) {
+    if (lock_fd < 0) return;
+    struct stat st;
+    if (!fstat(lock_fd, &st) && st.st_size == 0) unlink(sess_path);
+    close(lock_fd);
+    lock_fd = -1;
 }
 
 static int list_sessions(const char *sdir) {
@@ -1562,7 +1604,7 @@ static int list_sessions(const char *sdir) {
         if (nl <= 6 || strcmp(e->d_name + nl - 6, ".jsonl")) continue;
         char *p = cat(sdir, e->d_name);
         struct stat st;
-        int ok = !stat(p, &st) && S_ISREG(st.st_mode);
+        int ok = !stat(p, &st) && S_ISREG(st.st_mode) && st.st_size > 0;
         free(p);
         if (!ok) continue;
         if (n == cap) { cap = cap ? cap * 2 : 32; es = realloc(es, cap * sizeof *es); }
@@ -1572,11 +1614,11 @@ static int list_sessions(const char *sdir) {
         n++;
     }
     closedir(d);
-    qsort(es, n, sizeof *es, cmp_sess);
+    if (n > 1) qsort(es, n, sizeof *es, cmp_sess);
     for (size_t i = 0; i < n; i++) {
         Buf p = {0};
         buf_fmt(&p, "%s%s.jsonl", sdir, es[i].id);
-        session_preview(p.p, &es[i].label, &es[i].scwd);
+        scan_transcript(p.p, 0, &es[i].label, &es[i].scwd);
         free(p.p);
         printf("%s\t%s\t%s\n", es[i].id,
                (es[i].label && *es[i].label) ? es[i].label : "(untitled)",
@@ -1599,6 +1641,7 @@ static int dispatch(char *l) {
         const Driver *nd = find_driver(d);
         if (!nd) { fputs("usage: /switch claude|codex|agy [model]\n", stderr); return 0; }
         close_child();
+        win = 0;
         free(model);
         drv = nd, model = m ? utf8_clean(m) : NULL;
         note("switched to %s%s%s", drv->name, model ? " " : "", model ? model : "");
@@ -1626,10 +1669,17 @@ int main(int argc, char **argv) {
     if (argc >= 2 && eq(argv[1], "call")) return cmd_call(argc - 2, argv + 2);
     setlocale(LC_CTYPE, "");
     ansi = isatty(2);
+#ifdef __APPLE__
+    char ep[4096];
+    uint32_t esz = sizeof ep;
+    if (!_NSGetExecutablePath(ep, &esz) && realpath(ep, self_bin)) ;
+    else snprintf(self_bin, sizeof self_bin, "%s", argc > 0 && argv[0] ? argv[0] : "minar");
+#else
     ssize_t rl = readlink("/proc/self/exe", self_bin, sizeof self_bin - 1);
     if (rl > 0) self_bin[rl] = 0;
     else if (!(argc > 0 && argv[0] && realpath(argv[0], self_bin)))
         snprintf(self_bin, sizeof self_bin, "%s", argc > 0 && argv[0] ? argv[0] : "minar");
+#endif
     const char *prompt = NULL, *resume = NULL, *home = getenv("HOME");
     int list_sess = 0;
     drv = &drivers[0];
@@ -1677,12 +1727,14 @@ int main(int argc, char **argv) {
     buf_fmt(&sp, "%s%s.jsonl", sdir, sess_id);
     sess_path = sp.p;
     free(sdir), free(root);
+    if (sess_lock(sess_path, !resume)) return 1;
     if (resume) {
         FILE *f = fopen(sess_path, "r+");
-        if (!f) { fprintf(stderr, "minar: no session %s\n", sess_path); return 1; }
-        if (!fseek(f, -1, SEEK_END) && fgetc(f) != '\n') { fseek(f, 0, SEEK_END); fputc('\n', f); }
-        fclose(f);
-        resume_load_state(sess_path, !prompt);
+        if (f) {
+            if (!fseek(f, -1, SEEK_END) && fgetc(f) != '\n') { fseek(f, 0, SEEK_END); fputc('\n', f); }
+            fclose(f);
+        }
+        scan_transcript(sess_path, !prompt, NULL, NULL);
     }
 
     struct sigaction sa = {0};
@@ -1710,6 +1762,7 @@ int main(int argc, char **argv) {
         if (isatty(0)) write_history(hist_path);
         close_child();
         host_close();
+        sess_unlock();
         free(steer_rd.b);
         return r;
     }
@@ -1721,6 +1774,7 @@ int main(int argc, char **argv) {
     if (isatty(0)) write_history(hist_path);
     close_child();
     host_close();
+    sess_unlock();
     free(steer_rd.b);
     return 0;
 }

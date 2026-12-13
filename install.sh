@@ -72,6 +72,7 @@ main() {
     [ -f "$bin" ] || die "archive did not contain minar binary"
 
     mkdir -p "$install_dir"
+    [ ! -d "${install_dir}/minar" ] || die "${install_dir}/minar is a directory"
     cp "$bin" "${install_dir}/.minar.tmp.$$"
     chmod 0755 "${install_dir}/.minar.tmp.$$"
     mv -f "${install_dir}/.minar.tmp.$$" "${install_dir}/minar"

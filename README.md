@@ -41,8 +41,10 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   so the agent can inspect its own runtime on demand via `Bash` (0 context cost otherwise).
 - No `--model`: each agent's default model.
 - `--handoff-at`: below 1 it is a fraction of the window the agent reports
-  (200000 if it reports none); 1 or more is an absolute token count. When the
-  last turn's context reaches it, the next message opens a new window.
+  (200000 at turn end if it reports none; 1000000 mid-turn before the first
+  window is reported); 1 or more is an absolute token count. When context
+  reaches it (at turn end **or mid-turn** during long multi-step turns), minar
+  cancels cleanly and opens a fresh context window to continue seamlessly.
 - `call`: generic host-tool RPC client invoked by the agent via `Bash` to call
   host tools over a local `AF_UNIX` socket (`MINAR_SOCK`, auto-injected with
   `MINAR_BIN`). Calls receive a synchronous JSON response (`{"ok":true,...}`) and

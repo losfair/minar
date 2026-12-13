@@ -24,6 +24,7 @@ jobs:
           python3 test.py ./minar
           ./minar --source | cc -std=c11 -O2 -Wall -Wextra -Werror -x c - -o /tmp/minar-src -ljansson -ledit
           rm -f /tmp/minar-src
+          bash -n install.sh && shellcheck -S warning install.sh
 
   test-asan:
     name: Test (ASan + UBSan)

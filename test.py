@@ -172,6 +172,17 @@ def claude():
             out({'type': 'result', 'subtype': 'success', 'is_error': False,
                  'usage': {'input_tokens': 10, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0, 'output_tokens': 5},
                  'modelUsage': {'claude-x': {'contextWindow': WIN}}}); continue
+        if 'MID_HO' in t and starts_count() == 1:
+            use({'type': 'tool_use', 'id': 'mh1', 'name': 'Bash', 'input': {'command': 'echo step1'}})
+            res('mh1', 'step1-ok')
+            delta('working...')
+            c = inp()
+            assert c.get('type') == 'control_request' and c['request'].get('subtype') == 'interrupt', c
+            out({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': c['request_id']}})
+            out({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'terminal_reason': 'aborted_tools',
+                 'usage': {'input_tokens': 100, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0, 'output_tokens': 10},
+                 'modelUsage': {'claude-x': {'contextWindow': WIN}}})
+            continue
         if 'SLOW' in t:
             delta('partial'); log(ev='waiting'); c = inp()
             out({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': c['request_id']}})
@@ -203,9 +214,13 @@ def claude():
         fin()
 
 def codex():
+    stubborn = False
     while True:
         m = inp(); meth, mid = m.get('method'), m.get('id')
-        if meth == 'initialize': out({'id': mid, 'result': {'userAgent': 'fake'}})
+        if meth == 'initialize':
+            if os.environ.get('FAKE_HS_DELAY'):
+                import time; log(ev='hs_wait'); time.sleep(0.35)
+            out({'id': mid, 'result': {'userAgent': 'fake'}})
         elif meth == 'thread/start': out({'id': mid, 'result': {'thread': {'id': 'th-1'}}})
         elif meth == 'turn/start':
             t = m['params']['input'][0]['text']; n = ctx_of(t); turn = 'tu-%d' % mid
@@ -289,6 +304,14 @@ def codex():
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': ' -> ' + stxt}})
                 out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'working... -> ' + stxt}}})
                 done('completed'); continue
+            if 'MID_HO' in t and starts_count() == 1:
+                out({'method': 'item/completed', 'params': {'item': {'type': 'commandExecution', 'command': 'echo step1', 'aggregatedOutput': 'step1-ok'}}})
+                out({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {'last': {'inputTokens': n}, 'total': {'inputTokens': 500, 'cachedInputTokens': 100, 'outputTokens': 20}, 'modelContextWindow': WIN}}})
+                c = inp()
+                assert c.get('method') == 'turn/interrupt', c
+                out({'id': c['id'], 'result': {}})
+                done('interrupted')
+                continue
             if 'SLOW' in t:
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'partial'}})
                 log(ev='waiting'); c = inp(); out({'id': c['id'], 'result': {}}); done('interrupted'); continue
@@ -302,7 +325,9 @@ def codex():
                 out({'method': 'item/reasoning/summaryTextDelta', 'params': {'delta': 'step 1'}})
                 out({'method': 'item/reasoning/summaryPartAdded', 'params': {'summaryIndex': 1}})
                 out({'method': 'item/reasoning/summaryTextDelta', 'params': {'delta': 'step 2'}})
-            emit('done', 'ok')
+            if 'STUBBORN' in t: stubborn = True
+            if not stubborn:
+                emit('done', 'ok')
             for d in ('Hello ', 'from codex'): out({'method': 'item/agentMessage/delta', 'params': {'delta': d}})
             out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'Hello from codex'}}})
             out({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
@@ -353,6 +378,14 @@ def agy():
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': ' -> ' + stxt}})
                 out({'jsonrpc': '2.0', 'id': s['id'], 'result': {'stopReason': 'end_turn',
                      'usage': {'inputTokens': 20, 'cachedReadTokens': 4, 'cachedWriteTokens': 0, 'outputTokens': 7}}})
+                continue
+            if 'MID_HO' in t and starts_count() == 1:
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'mh1', 'status': 'completed', 'name': 'Bash',
+                     'rawInput': {'command': 'echo step1'}, 'rawOutput': {'output': 'step1-ok'}})
+                upd({'sessionUpdate': 'usage_update', 'used': n, 'size': WIN})
+                c = inp()
+                assert c.get('method') == 'session/cancel', c
+                ok({'stopReason': 'cancelled', 'usage': {'inputTokens': 100, 'cachedReadTokens': 0, 'cachedWriteTokens': 0, 'outputTokens': 10}})
                 continue
             if 'SLOW' in t:
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'partial'}})
@@ -1685,6 +1718,11 @@ class T(unittest.TestCase):
             r0 = b.run('--resume')
             self.assertEqual(r0.returncode, 0, r0.stderr)
             self.assertEqual(r0.stdout, '')
+            # Also exercise empty existing sessions/ dir (must not trigger qsort(NULL, 0) UB)
+            os.makedirs(os.path.join(b.minar, 'sessions'), exist_ok=True)
+            r0b = b.run('--resume')
+            self.assertEqual(r0b.returncode, 0, r0b.stderr)
+            self.assertEqual(r0b.stdout, '')
 
             r1 = b.run(stdin='SET_TITLE:老会话标题\n/quit\n')
             self.assertEqual(r1.returncode, 0, r1.stderr)
@@ -1722,6 +1760,84 @@ class T(unittest.TestCase):
             self.assertIn('Hello from claude', r5.stderr)
             self.assertIn(f'session {s1} — 老会话标题', r5.stderr)
             self.assertEqual(r5.stdout, '')
+        finally:
+            b.close()
+
+    def test_mid_turn_handoff_all_drivers(self):
+        # 1. All 3 drivers rotate mid-turn cleanly when ctx hits limit, with 0 backoff and full continuation
+        for drv in ('claude', 'codex', 'agy'):
+            b = Box()
+            try:
+                r = b.run('--driver', drv, '-p', 'MID_HO CTX=750000 long task')
+                assert_clean(r.stderr)
+                self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
+                self.assertIn('mid-turn; rotating window', r.stderr, drv)
+                self.assertNotIn('retrying in', r.stderr, drv)
+                sts = b.starts()
+                self.assertEqual(len(sts), 2, drv)
+                p2 = b.prompts(sts[1]['pid'])[0]
+                self.assertIn('New context window for session', p2, drv)
+                self.assertIn('Context window reached limit mid-turn', p2, drv)
+                self.assertIn('MID_HO CTX=750000 long task', p2, drv)
+                self.assertIn('Hello from ' + drv, r.stdout, drv)
+            finally:
+                b.close()
+
+        # 2. P2-1: stale host call arriving during codex handshake is rejected with "no active turn"
+        import socket
+        tmpd = tempfile.mkdtemp(prefix='minar-hs-', dir='/tmp')
+        try:
+            b = Box(TMPDIR=tmpd, FAKE_HS_DELAY='1')
+            try:
+                p = b.popen('--driver', 'codex', '-p', 'STUBBORN')
+                b.wait_ev(ev='hs_wait')
+                sp = os.path.join(tmpd, f'minar-{p.pid}.sock')
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(5.0)
+                s.connect(sp)
+                s.sendall(b'{"tool":"done","arg":"STALE-HS"}\n')
+                resp = s.recv(4096)
+                s.close()
+                _, err = p.communicate(timeout=15)
+                assert_clean(err)
+                self.assertIn(b'no active turn', resp)
+                self.assertEqual(p.returncode, 3, err)
+                self.assertNotIn('STALE-HS', err)
+            finally:
+                b.close()
+        finally:
+            if os.path.exists(tmpd):
+                for f in os.listdir(tmpd): os.unlink(os.path.join(tmpd, f))
+                os.rmdir(tmpd)
+
+    def test_session_flock(self):
+        # Concurrent --resume on an active session is rejected by flock; succeeds once released;
+        # empty REPL quit unlinks 0-byte session file.
+        b = Box()
+        try:
+            r0 = b.run(stdin='/quit\n')
+            self.assertEqual(r0.returncode, 0, r0.stderr)
+            self.assertEqual(b.sessions(), [])
+
+            r1 = b.run('-p', 'first')
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            sid = b.sessions()[0][:-6]
+
+            # Hold the session open in a running turn; a second --resume must fail immediately
+            p = b.popen('--resume', sid, '-p', 'SLOW')
+            try:
+                b.wait_ev(ev='waiting')
+                r2 = b.run('--resume', sid, '-p', 'concurrent')
+                self.assertEqual(r2.returncode, 1, r2.stderr)
+                self.assertIn('already locked', r2.stderr)
+            finally:
+                p.send_signal(signal.SIGINT)
+                p.communicate(timeout=10)
+
+            # Once released, --resume succeeds again
+            r3 = b.run('--resume', sid, '-p', 'after unlock')
+            assert_clean(r3.stderr)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
         finally:
             b.close()
 
