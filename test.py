@@ -806,6 +806,12 @@ class T(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertIn('Hello from claude', out)
 
+    def test_version_flag(self):
+        for flag in ('--version', '-V'):
+            r = subprocess.run([MINAR, flag], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertRegex(r.stdout.strip(), r'^minar \S+$')
+
     def test_source_flag(self):
         import shutil
         # Copy binary to an isolated temp dir without minar.c to prove source is embedded

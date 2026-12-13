@@ -6,6 +6,14 @@ one resident child process per context window, gives the agent only `Bash` and
 and when a window fills up it simply starts a fresh process whose first message
 points at that transcript.
 
+## Install
+
+Prebuilt binaries (static musl on Linux `x86_64`/`aarch64`, native on macOS `aarch64`):
+
+    curl -fsSL https://raw.githubusercontent.com/losfair/minar/main/install.sh | bash
+
+Set `MINAR_INSTALL_DIR` (default `~/.local/bin`, or `/usr/local/bin` as root) or `MINAR_VERSION` (default latest) to override.
+
 ## Build
 
 Needs a C11 compiler, jansson, and libedit (`apt install libjansson-dev libedit-dev`; macOS ships libedit).
@@ -26,7 +34,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 
     minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume ID] [-p PROMPT]
     minar call <tool> [arg...]
-    minar --source
+    minar --source | --version
 
 - `--source`: print the embedded comment-stripped, whitespace-compacted `minar.c`
   so the agent can inspect its own runtime on demand via `Bash` (0 context cost otherwise).

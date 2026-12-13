@@ -70,12 +70,13 @@ jobs:
       - name: Build static musl binary (Linux)
         if: runner.os == 'Linux'
         run: |
-          docker run --rm -v "$PWD:/src" -w /src alpine:3.21 sh -euxc '
+          docker run --rm -e VERSION="${{ steps.ver.outputs.tag }}" -v "$PWD:/src" -w /src alpine:3.21 sh -euxc '
             apk add --no-cache gcc musl-dev make python3 jansson-dev jansson-static libedit-dev libedit-static ncurses-dev ncurses-static file
-            make minar LDFLAGS="-static" LDLIBS="-ljansson -ledit -lncursesw"
+            make minar VERSION="$VERSION" LDFLAGS="-static" LDLIBS="-ljansson -ledit -lncursesw"
             strip minar
             file minar
             file minar | grep -q "statically linked"
+            test "$(./minar --version)" = "minar $VERSION"
             ./minar --source > /dev/null
             python3 test.py ./minar
           '
@@ -85,8 +86,9 @@ jobs:
         run: |
           brew install jansson
           JPREFIX=$(brew --prefix jansson)
-          make minar CPPFLAGS="-I${JPREFIX}/include" LDLIBS="${JPREFIX}/lib/libjansson.a -ledit"
+          make minar VERSION="${{ steps.ver.outputs.tag }}" CPPFLAGS="-I${JPREFIX}/include" LDLIBS="${JPREFIX}/lib/libjansson.a -ledit"
           strip minar
+          test "$(./minar --version)" = "minar ${{ steps.ver.outputs.tag }}"
           python3 test.py ./minar
 
       - name: Package tarball

@@ -34,6 +34,9 @@
 #define DIGEST_HARD 16384
 #define PROJECT_SOFT 24576
 #define WIN_FALLBACK 200000
+#ifndef MINAR_VERSION
+#define MINAR_VERSION "dev"
+#endif
 
 /* ---------- 1. buffers, line reader, UTF-8, clipping ---------- */
 
@@ -1305,7 +1308,7 @@ static void status(void) {
 static void usage(void) {
     fputs("usage: minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume ID] [-p PROMPT]\n"
           "       minar call <tool> [arg...]\n"
-          "       minar --source\n"
+          "       minar --source | --version\n"
           "REPL: /handoff [prompt]  /switch <driver> [model]  /status  /quit\n", stderr);
     exit(2);
 }
@@ -1410,6 +1413,7 @@ static int dispatch(char *l) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && (eq(argv[1], "--version") || eq(argv[1], "-V"))) { puts("minar " MINAR_VERSION); return 0; }
     if (argc == 2 && eq(argv[1], "--source")) return print_source();
     if (argc >= 2 && eq(argv[1], "call")) return cmd_call(argc - 2, argv + 2);
     setlocale(LC_CTYPE, "");
