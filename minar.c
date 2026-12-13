@@ -195,7 +195,7 @@ static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
 static int last_exit, turn_tools, turn_posted, host_fd = -1, lock_fd = -1, turn_ev, want_handoff;
 static int title_manual, title_changes, title_turn, user_turns;
-static char *sess_id, *sess_path, *sess_title, *digest_path, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108], req_path[128];
+static char *sess_id, *sess_path, *sess_title, *digest_path, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
 static json_t *oa_msgs;
 #ifdef MINAR_HAS_SOURCE
 static const unsigned char minar_src[] = {
@@ -293,8 +293,9 @@ static void add_block(const char *s) {
     add_text(s);
     if (streamed) ui_mode(UI_IDLE);
 }
-static long long limit(void) {
-    return handoff_at < 1.0 ? (long long)((win ? win : WIN_FALLBACK) * handoff_at) : (long long)handoff_at;
+static long long limit(int mid) {
+    long long base = win ? win : (mid ? 1000000 : WIN_FALLBACK);
+    return handoff_at < 1.0 ? (long long)(base * handoff_at) : (long long)handoff_at;
 }
 
 /* ---------- 2. JSONL transcript, memory files, skills ---------- */
@@ -317,12 +318,11 @@ static void show_tool(const char *name, const char *in) {
     free(ci);
 }
 
-static void log_tool(const char *name, const char *in, const char *out, int done, int shown) {
+static void log_tool(const char *name, const char *in, const char *out, int done) {
     char *co = clip(out ? out : ""), *ci = utf8_clean(in), *o = utf8_clean(co);
     free(co);
     break_text();
     ui_mode(UI_IDLE);
-    if (!shown) show_tool(name, ci);
     logj(json_pack("{s:s,s:I,s:s,s:s,s:s}", "t", "tool", "ts", now(), "name", name, "in", ci, "out", o));
     if (done) turn_tools++;
     free(ci), free(o);
@@ -376,18 +376,18 @@ static char *opening(const char *msg) {
     buf_fmt(&o, "[minar] %s %s%s. Cwd: %s. Transcript: %s (JSONL: meta|user|tool|assistant|host|title; sessions in ~/.minar/sessions/).%s\n"
             "Tools: %s. Memory: %s (<=8 KB, injected below if non-empty), ~/.minar/projects/<name>.md (<=24 KB); "
             "Skills: ./.agents/skills/*/SKILL.md (overrides ~/.minar/skills/*/SKILL.md) — read via Bash only when relevant; update in place, no progress logs. %s\n"
-            "Messaging (via Bash): ordinary text is internal only and NOT delivered to the user. "
-            "Use `%s call post <<'EOF'` (or single-quoted arg) to message the user. "
-            "End every turn with `%s call done \"<evidence>\"` (verified work, or greeting/answer with nothing left) "
-            "or `%s call need_human \"<question>\"` (only when truly blocked on a decision, asked via `post` first; never for greetings/open chat, never invent unasked work). "
-            "Other calls: `%s call title \"<short title>\"` (once topic is clear, <=30 chars, user's language), `%s call handoff`, `%s call status`.%s%s",
+            "Host calls (via Bash; `%s call <tool>`, body via stdin e.g. `<<'EOF'`): ordinary text is internal only and NOT delivered to the user. "
+            "Use `post` to message the user. "
+            "End every turn with `done` (stdin: verified work, or greeting/answer with nothing left) "
+            "or `need_human` (stdin: question; only when truly blocked on a decision, asked via `post` first; never for greetings/open chat, never invent unasked work). "
+            "Other tools: `title` (once topic is clear, <=30 chars, user's language), `handoff`, `status`.%s%s",
             need_opening == 1 ? "Session" : "New context window for session", sess_id,
             t_hint.p ? t_hint.p : "", ccwd, sess_path,
             src_hint.p ? src_hint.p : "", drv == OPENAI ? "Bash" : "Bash, WebSearch", digest_path,
             need_opening == 1
                 ? "Search transcripts via Bash (tail/rg) if needed."
                 : "Read needed context from the transcript tail (and earlier decisions) via Bash before acting.",
-            self_bin, self_bin, self_bin, self_bin, self_bin, self_bin,
+            self_bin,
             mem.p ? "\n" : "", mem.p ? mem.p : "");
     if (msg) buf_fmt(&o, "%s---\n%s", o.n && o.p[o.n - 1] == '\n' ? "" : "\n", msg);
     free(src_hint.p), free(t_hint.p), free(mem.p);
@@ -433,7 +433,7 @@ static void slot_free(int k) {
 }
 static void slot_flush(void) {
     for (int k = 0; k < SLOTS; k++)
-        if (slot[k].id) { log_tool(slot[k].name, slot[k].in, "", 0, 1); slot_free(k); }
+        if (slot[k].id) { log_tool(slot[k].name, slot[k].in, "", 0); slot_free(k); }
 }
 
 static int wait_exit(pid_t pid, int *st) {
@@ -462,25 +462,14 @@ static int reap_sub(void) {
 
 /* Close the resident child; the next turn starts a new context window. */
 static void close_child(void) {
-    int st = 0;
     if (!need_opening) need_opening = 2;
     if (oa_msgs) { json_decref(oa_msgs); oa_msgs = NULL; }
     base_in += win_in, base_cached += win_cached, base_out += win_out;
     win_in = win_cached = win_out = 0;
     if (!ch.pid) return;
-    if (ch.in >= 0) close(ch.in);
-    if (ch.rd.fd >= 0) close(ch.rd.fd);
-    if (!wait_exit(ch.pid, &st)) {
-        kill(ch.pid, SIGTERM);
-        if (!wait_exit(ch.pid, &st)) {
-            kill(ch.pid, SIGKILL);
-            while (waitpid(ch.pid, &st, 0) < 0 && errno == EINTR) ;
-        }
-    }
-    ch_pgid = 0;
-    last_exit = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    last_exit = reap_sub();
     free(ch.thread), free(ch.turn), free(ch.steer_txt), free(ch.steer_q.p);
-    ch.pid = 0, ch.thread = ch.turn = ch.steer_txt = NULL, ch.steer_q = (Buf){0};
+    ch.thread = ch.turn = ch.steer_txt = NULL, ch.steer_q = (Buf){0};
     ch.inflight = ch.turn_done = 0, ch.steer_req = 0;
     slot_flush();
 }
@@ -490,7 +479,6 @@ static void on_term(int s) {
     pid_t p = (pid_t)ch_pgid;
     if (p > 0) { if (kill(-p, SIGTERM) < 0) kill(p, SIGTERM); }
     if (sock_path[0]) unlink(sock_path);
-    if (req_path[0]) unlink(req_path);
     signal(s, SIG_DFL);
     raise(s);
 }
@@ -697,16 +685,14 @@ static int apply_title(const char *raw, int manual, const char **err) {
 }
 
 static json_t *host_dispatch(json_t *req) {
-    const char *tool = jps(req, "tool");
-    json_t *arg = json_object_get(req, "arg");
-    const char *tx = json_string_value(arg);
+    const char *tool = jps(req, "tool"), *tx = jps(req, "arg");
     if (!tool || !*tool) return json_pack("{s:b,s:s}", "ok", 0, "error", "missing tool");
     if (eq(tool, "status"))
         return json_pack("{s:b,s:s,s:s,s:s?,s:s,s:s,s:s,s:s?,s:I,s:I,s:I,s:{s:I,s:I,s:I}}",
                          "ok", 1, "tool", "status", "session", sess_id, "title", sess_title,
                          "cwd", ccwd, "transcript", sess_path, "driver", drv->name, "model", model,
                          "ctx", (json_int_t)ctx, "window", (json_int_t)win,
-                         "handoff_at", (json_int_t)limit(),
+                         "handoff_at", (json_int_t)limit(0),
                          "tokens", "input", (json_int_t)(base_in + win_in),
                          "cached", (json_int_t)(base_cached + win_cached),
                          "output", (json_int_t)(base_out + win_out));
@@ -715,7 +701,7 @@ static json_t *host_dispatch(json_t *req) {
         int rc = apply_title(tx ? tx : "", 0, &err);
         if (rc < 0) return json_pack("{s:b,s:s}", "ok", 0, "error", err);
         if (rc > 0) {
-            logj(json_pack("{s:s,s:I,s:s,s:s}", "t", "host", "ts", now(), "tool", "title", "arg", sess_title));
+            logj(json_pack("{s:s,s:I,s:s,s:b}", "t", "title", "ts", now(), "title", sess_title, "manual", 0));
             note("title: %s", sess_title);
         }
         return json_pack("{s:b,s:s,s:s}", "ok", 1, "tool", "title", "title", sess_title);
@@ -734,7 +720,7 @@ static json_t *host_dispatch(json_t *req) {
     }
     if (!eq(tool, "done") && !eq(tool, "need_human") && !eq(tool, "handoff"))
         return json_pack("{s:b,s:s}", "ok", 0, "error", "unknown tool");
-    if (eq(tool, "need_human") && (!arg || (tx && !*tx)))
+    if (eq(tool, "need_human") && (!tx || !*tx))
         return json_pack("{s:b,s:s}", "ok", 0, "error", "need_human requires a message");
     if ((eq(tool, "done") || eq(tool, "need_human")) && !turn_posted)
         return json_pack("{s:b,s:s}", "ok", 0, "error",
@@ -743,7 +729,6 @@ static json_t *host_dispatch(json_t *req) {
     char *ctx_s = tx && *tx ? utf8_clean(tx) : NULL;
     json_t *rec = json_pack("{s:s,s:I,s:s}", "t", "host", "ts", now(), "tool", tool);
     if (ctx_s) json_object_set_new(rec, "arg", json_string(ctx_s));
-    else if (arg) json_object_set(rec, "arg", arg);
     logj(rec);
     json_t *resp;
     if (eq(tool, "done")) {
@@ -752,7 +737,7 @@ static json_t *host_dispatch(json_t *req) {
         resp = json_pack("{s:b,s:s}", "ok", 1, "tool", "done");
     } else if (eq(tool, "need_human")) {
         turn_ev = EV_NEED_HUMAN;
-        note("need_human: %s (type anytime to reply)", ctx_s ? ctx_s : "(json)");
+        note("need_human: %s (type anytime to reply)", ctx_s);
         resp = json_pack("{s:b,s:s,s:s}", "ok", 1, "tool", "need_human", "note",
                          "shown to user; continue unblocked work now, or end turn when fully blocked");
     } else {
@@ -829,17 +814,16 @@ static void host_close(void) {
 
 static int cmd_call(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
-    if (argc < 1 || !argv[0][0]) { fputs("usage: minar call <tool> [arg...]\n", stderr); return 2; }
+    if (argc != 1 || !argv[0][0]) { fputs("usage: minar call <tool> (body on stdin)\n", stderr); return 2; }
     const char *sp = getenv("MINAR_SOCK");
     if (!sp || !*sp || strlen(sp) >= sizeof((struct sockaddr_un){0}).sun_path) {
         fputs("minar call: MINAR_SOCK is not set\n", stderr);
         return 2;
     }
     Buf pl = {0};
-    if ((argc == 2 && eq(argv[1], "-")) || (argc == 1 && eq(argv[0], "post") && !isatty(0))) {
+    if (!isatty(0)) {
         char tmp[4096];
-        size_t cap = HOST_MAX - 1024;
-        while (pl.n < cap) {
+        for (size_t cap = HOST_MAX - 1024; pl.n < cap; ) {
             size_t want = cap - pl.n;
             if (want > sizeof tmp) want = sizeof tmp;
             ssize_t k = read(0, tmp, want);
@@ -848,20 +832,11 @@ static int cmd_call(int argc, char **argv) {
             buf_add(&pl, tmp, (size_t)k);
         }
         if (pl.n && pl.p[pl.n - 1] == '\n') pl.p[--pl.n] = 0;
-    } else {
-        for (int i = 1; i < argc; i++) {
-            if (i > 1) buf_add(&pl, " ", 1);
-            buf_add(&pl, argv[i], strlen(argv[i]));
-        }
     }
     char *ct = utf8_clean(argv[0]);
     json_t *req = json_pack("{s:s}", "tool", ct);
     free(ct);
-    if (pl.n) {
-        json_t *d = (!eq(argv[0], "post") && (pl.p[0] == '{' || pl.p[0] == '[')) ? json_loads(pl.p, 0, NULL) : NULL;
-        if (d) json_object_set_new(req, "arg", d);
-        else { char *ca = utf8_clean(pl.p); json_object_set_new(req, "arg", json_string(ca)); free(ca); }
-    }
+    if (pl.n) { char *ca = utf8_clean(pl.p); json_object_set_new(req, "arg", json_string(ca)); free(ca); }
     free(pl.p);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) { perror("minar call: socket"); json_decref(req); return 1; }
@@ -1019,7 +994,7 @@ static void cl_tool_result(const char *id, json_t *content) {
         if (s) buf_fmt(&b, "%s%s", b.n ? "\n" : "", s);
     }
     for (int k = 0; k < SLOTS; k++)
-        if (slot[k].id && eq(id, slot[k].id)) { log_tool(slot[k].name, slot[k].in, b.p, 1, 1); slot_free(k); break; }
+        if (slot[k].id && eq(id, slot[k].id)) { log_tool(slot[k].name, slot[k].in, b.p, 1); slot_free(k); break; }
     free(b.p);
 }
 static int cl_uuid_seen(json_t *j) {
@@ -1053,7 +1028,7 @@ static int cl_line(json_t *j) {
                 show_tool(name, in);
                 int s = 0;
                 while (s < SLOTS && slot[s].id) s++;
-                if (s == SLOTS) { log_tool(name, in, "", 0, 1); free(in); continue; }
+                if (s == SLOTS) { log_tool(name, in, "", 0); free(in); continue; }
                 slot[s].id = strdup(jps(c, "id") ? jps(c, "id") : "");
                 slot[s].name = strdup(name);
                 slot[s].in = in;
@@ -1175,11 +1150,12 @@ static int cx_line(json_t *j) {
         it = jp(j, "params.item");
         t = jps(it, "type");
         if (eq(t, "agentMessage")) { add_block(jps(it, "text")); streamed = 0; }
-        else if (eq(t, "commandExecution")) log_tool("Bash", jps(it, "command"), jps(it, "aggregatedOutput"), 1, 0);
-        else if (eq(t, "webSearch")) log_tool("WebSearch", jps(it, "query"), "", 1, 0);
+        else if (eq(t, "commandExecution")) { show_tool("Bash", jps(it, "command")); log_tool("Bash", jps(it, "command"), jps(it, "aggregatedOutput"), 1); }
+        else if (eq(t, "webSearch")) { show_tool("WebSearch", jps(it, "query")); log_tool("WebSearch", jps(it, "query"), "", 1); }
         else if (eq(t, "fileChange")) {
             char *in = json_dumps(json_object_get(it, "changes"), JSON_COMPACT);
-            log_tool("apply_patch", in, jps(it, "status"), 1, 0);
+            show_tool("apply_patch", in);
+            log_tool("apply_patch", in, jps(it, "status"), 1);
             free(in);
         }
     } else if (eq(m, "thread/tokenUsage/updated")) {
@@ -1255,17 +1231,14 @@ static int ag_line(json_t *j) {
         ro = json_object_get(u, "rawOutput");
         if (!(out = jps(ro, "output")) && !(out = json_string_value(ro)) && ro)
             out = dump = json_dumps(ro, JSON_COMPACT | JSON_ENCODE_ANY);
-        log_tool(name, in, out, 1, 0);
+        show_tool(name, in);
+        log_tool(name, in, out, 1);
         free(in), free(dump);
     }
     return 0;
 }
 
 /* openai: native OpenAI-compatible Chat Completions with reasoning + Bash tool via curl SSE. */
-static const char *oa_model(void) {
-    const char *m = model ? model : getenv("OPENAI_MODEL");
-    return m && *m ? m : NULL;
-}
 static void oa_steer(const char *t) {
     if (ch.steer_q.n) buf_add(&ch.steer_q, "\n", 1);
     buf_add(&ch.steer_q, t, strlen(t));
@@ -1276,7 +1249,7 @@ static char *oa_exec_bash(const char *cmd) {
     break_text();
     ui_mode(UI_IDLE);
     show_tool("Bash", cmd);
-    const char *sh = !access("/bin/bash", X_OK) ? "/bin/bash" : !access("/usr/bin/bash", X_OK) ? "/usr/bin/bash" : "/bin/sh";
+    const char *sh = !access("/bin/bash", X_OK) ? "/bin/bash" : "/bin/sh";
     const char *av[] = {sh, "-c", cmd, NULL};
     if (spawn(av, 1)) return strdup("minar: failed to exec bash");
     close(ch.in), ch.in = -1;
@@ -1296,7 +1269,7 @@ static char *oa_exec_bash(const char *cmd) {
     int ex = reap_sub();
     if (ex != 0 && !intr_seen) buf_fmt(&out, "%s[exit %d]", out.n && out.p[out.n - 1] != '\n' ? "\n" : "", ex);
     const char *raw = out.p ? out.p : "";
-    log_tool("Bash", cmd, raw, 1, 1);
+    log_tool("Bash", cmd, raw, 1);
     char *cl = clip(raw), *res = utf8_clean(cl);
     free(cl), free(out.p);
     return res;
@@ -1305,13 +1278,12 @@ static char *oa_exec_bash(const char *cmd) {
 typedef struct { Buf id, name, args; } OaTC;
 
 static int oa_turn(const char *full) {
-    const char *mdl = oa_model();
-    if (!mdl) { note("openai: set --model or OPENAI_MODEL"); last_exit = 127; return 2; }
+    if (!model || !*model) { note("openai: set --model"); last_exit = 127; return 2; }
     const char *base = getenv("OPENAI_BASE_URL");
     if (!base || !*base) base = "https://api.openai.com/v1";
     size_t bl = strlen(base);
     while (bl > 1 && base[bl - 1] == '/') bl--;
-    Buf url = {0}, hdr_auth = {0}, data_arg = {0};
+    Buf url = {0}, hdr_auth = {0};
     buf_fmt(&url, "%.*s/chat/completions", (int)bl, base);
     const char *key = getenv("OPENAI_API_KEY"), *eff = getenv("OPENAI_REASONING_EFFORT");
     if (key && *key) buf_fmt(&hdr_auth, "Authorization: Bearer %s", key);
@@ -1320,27 +1292,17 @@ static int oa_turn(const char *full) {
     int rc = 1;
     for (;;) {
         json_t *req = json_pack("{s:s,s:O,s:b,s:{s:b},s:[{s:s,s:{s:s,s:s,s:{s:s,s:{s:{s:s}},s:[s]}}}]}",
-                                "model", mdl, "messages", oa_msgs, "stream", 1,
+                                "model", model, "messages", oa_msgs, "stream", 1,
                                 "stream_options", "include_usage", 1,
                                 "tools", "type", "function", "function",
                                 "name", "Bash", "description", "Run a shell command in the working directory and return stdout+stderr.",
                                 "parameters", "type", "object",
                                 "properties", "command", "type", "string", "required", "command");
         if (eff && *eff) json_object_set_new(req, "reasoning_effort", json_string(eff));
-        const char *tmp = getenv("TMPDIR");
-        if (!tmp || !*tmp || strlen(tmp) > 80) tmp = "/tmp";
-        snprintf(req_path, sizeof req_path, "%s/minar-req-%ld.json", tmp, (long)getpid());
-        FILE *rf = fopen(req_path, "w");
-        if (!rf && !eq(tmp, "/tmp")) {
-            snprintf(req_path, sizeof req_path, "/tmp/minar-req-%ld.json", (long)getpid());
-            rf = fopen(req_path, "w");
-        }
-        if (!rf) { json_decref(req); note("openai: cannot write %s", req_path); req_path[0] = 0; rc = 2; break; }
-        json_dumpf(req, rf, JSON_COMPACT);
-        fclose(rf), json_decref(req);
+        char *body = json_dumps(req, JSON_COMPACT);
+        json_decref(req);
+        if (!body) { rc = 2; break; }
 
-        data_arg.n = 0;
-        buf_fmt(&data_arg, "@%s", req_path);
         const char *av[20];
         int na = 0;
         av[na++] = "curl"; av[na++] = "-sS"; av[na++] = "-N"; av[na++] = "--no-buffer";
@@ -1348,9 +1310,11 @@ static int oa_turn(const char *full) {
         av[na++] = "-X"; av[na++] = "POST"; av[na++] = url.p;
         av[na++] = "-H"; av[na++] = "Content-Type: application/json";
         if (hdr_auth.n) { av[na++] = "-H"; av[na++] = hdr_auth.p; }
-        av[na++] = "--data-binary"; av[na++] = data_arg.p;
+        av[na++] = "--data-binary"; av[na++] = "@-";
         av[na] = NULL;
-        if (spawn(av, 0)) { unlink(req_path); req_path[0] = 0; last_exit = 127; rc = 2; break; }
+        if (spawn(av, 0)) { free(body); last_exit = 127; rc = 2; break; }
+        write_all(ch.in, body, strlen(body));
+        free(body);
         close(ch.in), ch.in = -1;
         ui_mode(UI_WAIT);
 
@@ -1426,7 +1390,6 @@ static int oa_turn(const char *full) {
             if (m & 2) poll_steer();
         }
         int ex = reap_sub();
-        unlink(req_path), req_path[0] = 0;
         ui_mode(UI_IDLE);
 
         int failed = !intr_seen && !intr && (ex != 0 || http_code < 200 || http_code >= 300 || sse_err);
@@ -1486,14 +1449,14 @@ static int oa_turn(const char *full) {
             continue;
         }
         if (!ntc) break;
-        long long mlim = (win || handoff_at >= 1.0) ? limit() : (long long)(1000000 * handoff_at);
+        long long mlim = limit(1);
         if (turn_ev != EV_DONE && turn_tools > 0 && ctx >= mlim) {
             mid_ho = 1;
             note("ctx %lld >= %lld mid-turn; rotating window", ctx, mlim);
             break;
         }
     }
-    free(url.p), free(hdr_auth.p), free(data_arg.p);
+    free(url.p), free(hdr_auth.p);
     return rc;
 }
 
@@ -1533,7 +1496,7 @@ static int turn(const char *msg) {
             if (!oa_msgs) {
                 ctx = 0;
                 oa_msgs = json_array();
-                logj(json_pack("{s:s,s:I,s:s,s:s?,s:s}", "t", "meta", "ts", now(), "driver", drv->name, "model", oa_model(), "cwd", ccwd));
+                logj(json_pack("{s:s,s:I,s:s,s:s?,s:s}", "t", "meta", "ts", now(), "driver", drv->name, "model", model, "cwd", ccwd));
             }
         } else if (!ch.pid) {
             ctx = 0;
@@ -1575,7 +1538,7 @@ static int turn(const char *msg) {
                 int t0 = turn_tools;
                 r = drv->line(j);
                 json_decref(j);
-                long long mlim = (win || handoff_at >= 1.0) ? limit() : (long long)(1000000 * handoff_at);
+                long long mlim = limit(1);
                 if (!r && !mid_ho && !intr_seen && turn_ev != EV_DONE && turn_tools > t0 && ctx >= mlim) {
                     mid_ho = 1;
                     note("ctx %lld >= %lld mid-turn; rotating window", ctx, mlim);
@@ -1603,8 +1566,8 @@ static int turn(const char *msg) {
         }
         if (r == 1) {
             backoff = 0;
-            if ((ch.pid || oa_msgs) && (want_handoff || ctx >= limit())) {
-                if (ctx >= limit()) note("ctx %lld >= %lld: next message opens a new window", ctx, limit());
+            if ((ch.pid || oa_msgs) && (want_handoff || ctx >= limit(0))) {
+                if (ctx >= limit(0)) note("ctx %lld >= %lld: next message opens a new window", ctx, limit(0));
                 close_child();
             }
             if (intr_seen || intr) { rc = 130; break; }
@@ -1623,9 +1586,9 @@ static int turn(const char *msg) {
             if (turn_tools > 0) nudges = 0;
             if (++nudges > 2 || ++total_nudges > 10) { rc = 3; break; }
             Buf nb = {0};
-            buf_fmt(&nb, "[minar] No turn-end host call received.%s Finish with `%s call done \"<evidence>\"` "
-                         "(verified work, or reply with nothing left) or `%s call need_human \"<question>\"` (truly blocked).",
-                    turn_posted ? "" : " Ordinary text is not delivered — reply via `minar call post` first.",
+            buf_fmt(&nb, "[minar] No turn-end host call received.%s Finish via `%s call done` "
+                         "(stdin: verified work, or reply with nothing left) or `%s call need_human` (stdin: question, truly blocked).",
+                    turn_posted ? "" : " Ordinary text is not delivered — reply via `minar call post` (stdin) first.",
                     self_bin, self_bin);
             next = nudge_body(nb.p, cmsg);
             free(nb.p);
@@ -1659,15 +1622,14 @@ retry_check:
 
 static void status(void) {
     ui_mode(UI_IDLE);
-    const char *m = drv == OPENAI ? oa_model() : model;
     printf("session %s\n", sess_id);
     if (sess_title) printf("title %s\n", sess_title);
     printf("cwd %s\ntranscript %s\ndriver %s model %s pid %d\n",
-           ccwd, sess_path, drv->name, m ? m : "(default)", (int)ch.pid);
+           ccwd, sess_path, drv->name, model ? model : "(default)", (int)ch.pid);
     if (handoff_at < 1.0 && !win)
         printf("ctx %lld handoff at %.0f%% window (pending)\n", ctx, handoff_at * 100.0);
     else
-        printf("ctx %lld handoff at %lld window %lld\n", ctx, limit(), win);
+        printf("ctx %lld handoff at %lld window %lld\n", ctx, limit(0), win);
     printf("tokens input %lld cached %lld output %lld\n",
            base_in + win_in, base_cached + win_cached, base_out + win_out);
     fflush(stdout);
@@ -1675,7 +1637,7 @@ static void status(void) {
 
 static void usage(void) {
     fputs("usage: minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT]\n"
-          "       minar call <tool> [arg...]\n"
+          "       minar call <tool> (body on stdin)\n"
           "       minar --source | --version\n"
           "REPL: /handoff [prompt]  /switch <driver> [model]  /title [text]  /status  /quit\n", stderr);
     exit(2);
@@ -1788,20 +1750,16 @@ static void scan_transcript(const char *path, int show, char **label_out, char *
             if (name) show_tool(name, in ? in : "");
         } else if (eq(t, "title")) {
             const char *s = jps(j, "title");
-            char *ct = s && *s ? clean_title(s) : NULL;
+            int man = json_is_true(json_object_get(j, "manual"));
+            char *ct = s && *s && (man || !manual) ? clean_title(s) : NULL;
             if (ct && *ct) {
-                free(title); title = ct; manual = 1; tturn = turns;
+                if (!man && title && !eq(title, ct)) changes++;
+                free(title); title = ct; tturn = turns;
+                if (man) manual = 1;
                 if (!preview && show) note("title: %s", title);
             } else free(ct);
         } else if (eq(t, "host")) {
             const char *tool = jps(j, "tool"), *s = jps(j, "arg");
-            if (eq(tool, "title") && s && *s && !manual) {
-                char *ct = clean_title(s);
-                if (*ct) {
-                    if (title && !eq(title, ct)) changes++;
-                    free(title); title = ct; tturn = turns;
-                } else free(ct);
-            }
             if (!preview && show && tool) {
                 if (eq(tool, "post") && s && *s)
                     fprintf(stderr, "%s%s", s, s[strlen(s) - 1] == '\n' ? "" : "\n");
@@ -1928,7 +1886,7 @@ static int dispatch(char *l) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && (eq(argv[1], "--version") || eq(argv[1], "-V"))) { puts("minar " MINAR_VERSION); return 0; }
+    if (argc == 2 && eq(argv[1], "--version")) { puts("minar " MINAR_VERSION); return 0; }
     if (argc == 2 && eq(argv[1], "--source")) return print_source();
     if (argc >= 2 && eq(argv[1], "call")) return cmd_call(argc - 2, argv + 2);
     setlocale(LC_CTYPE, "");

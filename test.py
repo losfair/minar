@@ -14,9 +14,9 @@ import json, os, re, signal, subprocess, sys
 drv = os.path.basename(sys.argv[0])
 LOG, WIN = os.environ['FAKE_LOG'], int(os.environ.get('FAKE_WIN', '1000000'))
 
-def emit(*args, stdin=None):
-    kw = {'input': stdin} if stdin is not None else {'stdin': subprocess.DEVNULL}
-    return subprocess.run([os.environ['MINAR_BIN'], 'call', *args], capture_output=True, text=True, **kw)
+def emit(tool, body=None):
+    kw = {'input': body} if body is not None else {'stdin': subprocess.DEVNULL}
+    return subprocess.run([os.environ['MINAR_BIN'], 'call', tool], capture_output=True, text=True, **kw)
 
 def reply(msg, done_ev='ok'):
     r = emit('post', msg)
@@ -107,9 +107,11 @@ def claude():
             assert r3.returncode == 0 and '"ok":true' in r3.stdout, r3.stdout
             r_pjson = emit('post', '{"raw":true}')
             assert r_pjson.returncode == 0, r_pjson.stdout
-            r_pstdin = emit('post', stdin='line1\nline2\n')
+            r_pstdin = emit('post', 'line1\nline2\n')
             assert r_pstdin.returncode == 0, r_pstdin.stdout
-            r4 = emit('done', '{"checked":true}')
+            r_cliarg = subprocess.run([os.environ['MINAR_BIN'], 'call', 'post', 'disallowed'], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            assert r_cliarg.returncode == 2 and 'body on stdin' in r_cliarg.stderr, (r_cliarg.returncode, r_cliarg.stderr)
+            r4 = emit('done', 'checked')
             assert r4.returncode == 0, r4.stdout
             delta('internal monologue only'); use({'type': 'text', 'text': 'internal monologue only'}); fin(5); continue
         if 'NH_WITH_WORK' in t:
@@ -878,10 +880,9 @@ class T(unittest.TestCase):
         self.assertIn('Hello from claude', out)
 
     def test_version_flag(self):
-        for flag in ('--version', '-V'):
-            r = subprocess.run([MINAR, flag], capture_output=True, text=True, timeout=10)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertRegex(r.stdout.strip(), r'^minar \S+$')
+        r = subprocess.run([MINAR, '--version'], capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout.strip(), r'^minar \S+$')
 
     def test_source_flag(self):
         import shutil
@@ -1432,7 +1433,7 @@ class T(unittest.TestCase):
                 ('handoff', None),
                 ('post', '{"raw":true}'),
                 ('post', 'line1\nline2'),
-                ('done', {'checked': True}),
+                ('done', 'checked'),
             ])
             # Posted replies go to stdout; ordinary assistant text stays weakened on stderr only
             self.assertIn('{"raw":true}\nline1\nline2\n', r.stdout)
@@ -1453,7 +1454,7 @@ class T(unittest.TestCase):
 
         # 3. Calling `minar call` outside a host session fails with rc=2
         env = dict(os.environ); env.pop('MINAR_SOCK', None)
-        r3 = subprocess.run([MINAR, 'call', 'done', 'x'], capture_output=True, text=True, env=env, timeout=10)
+        r3 = subprocess.run([MINAR, 'call', 'done'], input='x', capture_output=True, text=True, env=env, timeout=10)
         self.assertEqual(r3.returncode, 2)
         self.assertIn('MINAR_SOCK is not set', r3.stderr)
 
@@ -1898,7 +1899,7 @@ class T(unittest.TestCase):
                                  'function': {'name': 'Bash', 'arguments': '{"command":"echo step1"}'}}]}}]})
                         send_ev({'choices': [], 'usage': {'prompt_tokens': 800000, 'completion_tokens': 10}})
                     elif n == 2:
-                        cmd = f'"{MINAR}" call post "done after rotate" && "{MINAR}" call done rotated'
+                        cmd = f'printf "%s" "done after rotate" | "{MINAR}" call post && printf "%s" "rotated" | "{MINAR}" call done'
                         send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'c2', 'type': 'function',
                                  'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
                         send_ev({'choices': [], 'usage': {'prompt_tokens': 200, 'completion_tokens': 10}})
@@ -1908,14 +1909,14 @@ class T(unittest.TestCase):
                 elif mode['kind'] == 'normal' and n == 1:
                     send_ev({'choices': [{'delta': {'reasoning_content': 'think ', 'reasoning_details': [{'type': 'reasoning.text', 'text': 'think ', 'index': 0}]}}]})
                     send_ev({'choices': [{'delta': {'reasoning_content': 'more', 'reasoning_details': [{'type': 'reasoning.text', 'text': 'more', 'index': 0}]}}]})
-                    cmd = f'echo oa-ok && "{MINAR}" call post "Hello from openai" && "{MINAR}" call done verified'
+                    cmd = f'echo oa-ok && printf "%s" "Hello from openai" | "{MINAR}" call post && printf "%s" "verified" | "{MINAR}" call done'
                     arg = json.dumps({'command': cmd})
                     send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'tc_1', 'type': 'function', 'function': {'name': 'Bash', 'arguments': arg[:10]}}]}}]})
                     send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': arg[10:]}}]}}]})
                     send_ev({'choices': [], 'usage': {'prompt_tokens': 300, 'completion_tokens': 20, 'prompt_tokens_details': {'cached_tokens': 50}}})
                 else:
                     if mode['kind'] == 'retry429':
-                        cmd = f'"{MINAR}" call post "Hello after 429" && "{MINAR}" call done after429'
+                        cmd = f'printf "%s" "Hello after 429" | "{MINAR}" call post && printf "%s" "after429" | "{MINAR}" call done'
                         if n == 2:
                             send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'tc_r', 'type': 'function', 'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
                             send_ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
@@ -1988,13 +1989,12 @@ class T(unittest.TestCase):
             finally:
                 b3.close()
 
-            # 4. Missing --model / OPENAI_MODEL exits 1 immediately without retry
+            # 4. Missing --model exits 1 immediately without retry
             b4 = Box(OPENAI_BASE_URL=base)
             try:
-                env = b4.env.copy(); env.pop('OPENAI_MODEL', None)
-                p4 = subprocess.run([MINAR, '--driver', 'openai', '-p', 'hi'], capture_output=True, text=True, env=env, cwd=b4.cwd, timeout=10)
+                p4 = subprocess.run([MINAR, '--driver', 'openai', '-p', 'hi'], capture_output=True, text=True, env=b4.env, cwd=b4.cwd, timeout=10)
                 self.assertEqual(p4.returncode, 1, p4.stderr)
-                self.assertIn('set --model or OPENAI_MODEL', p4.stderr)
+                self.assertIn('set --model', p4.stderr)
             finally:
                 b4.close()
         finally:

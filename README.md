@@ -33,10 +33,10 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 ## Use
 
     minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT]
-    minar call <tool> [arg...]
+    minar call <tool>                  # payload on stdin (e.g. heredoc <<'EOF')
     minar --source | --version
 
-- `--driver openai`: native OpenAI-compatible Chat Completions with reasoning (`reasoning_content` / `reasoning` / `reasoning_details`) + `Bash` tool via `curl` SSE (no extra link deps). Uses `OPENAI_BASE_URL` (default `https://api.openai.com/v1`), optional `OPENAI_API_KEY`, `--model` / `OPENAI_MODEL`, and optional `OPENAI_REASONING_EFFORT`.
+- `--driver openai`: native OpenAI-compatible Chat Completions with reasoning (`reasoning_content` / `reasoning` / `reasoning_details`) + `Bash` tool via `curl` SSE (no extra link deps). Uses `--model`, `OPENAI_BASE_URL` (default `https://api.openai.com/v1`), optional `OPENAI_API_KEY`, and optional `OPENAI_REASONING_EFFORT`.
 - `--resume [ID]`: with `ID`, resume that session in a fresh context window; without `ID`, list saved sessions (`id<TAB>title<TAB>cwd`, newest first).
 - `--source`: print the embedded comment-stripped, whitespace-compacted `minar.c`
   so the agent can inspect its own runtime on demand via `Bash` (0 context cost otherwise).
@@ -48,26 +48,27 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   cancels cleanly and opens a fresh context window to continue seamlessly.
 - `call`: generic host-tool RPC client invoked by the agent via `Bash` to call
   host tools over a local `AF_UNIX` socket (`MINAR_SOCK`, auto-injected with
-  `MINAR_BIN`). Calls receive a synchronous JSON response (`{"ok":true,...}`) and
-  non-query calls are logged to the JSONL transcript (`{"t":"host", ...}`):
-  - `minar call post "<msg>"` (or stdin/heredoc, e.g. `minar call post <<'EOF'`) —
-    deliver a message to the user on `stdout` (ordinary assistant text is rendered
-    dimmed on `stderr` like reasoning summary and does not reach `stdout`).
-  - `minar call done "<evidence>"` — mark the turn finished & verified (requires
-    at least one `post` in the current turn).
-  - `minar call need_human "<question>"` — non-blocking pause for a real user
-    decision (asked visibly via `post` first; the user can answer anytime via
-    mid-turn steering); the agent keeps working on unblocked tasks and only pauses
-    for human input when truly blocked (staying alive even in `-p` mode until the
-    human replies and calls `done`, or stdin closes / Ctrl-C).
-  - `minar call title "<short title>"` — set the session title once the topic is
+  `MINAR_BIN`). Payloads are always passed on `stdin` (e.g. `minar call post <<'EOF'`);
+  calls receive a synchronous JSON response (`{"ok":true,...}`) and non-query
+  calls are logged to the JSONL transcript (`{"t":"host", ...}`):
+  - `minar call post` — deliver a message (from `stdin`) to the user on `stdout`
+    (ordinary assistant text is rendered dimmed on `stderr` like reasoning
+    summary and does not reach `stdout`).
+  - `minar call done` — mark the turn finished & verified (optional evidence on
+    `stdin`; requires at least one `post` in the current turn).
+  - `minar call need_human` — non-blocking pause for a real user decision
+    (question on `stdin`, asked visibly via `post` first; the user can answer
+    anytime via mid-turn steering); the agent keeps working on unblocked tasks
+    and only pauses for human input when truly blocked (staying alive even in
+    `-p` mode until the human replies and calls `done`, or stdin closes / Ctrl-C).
+  - `minar call title` — set the session title from `stdin` once the topic is
     clear (collapsed to one line, <=30 chars, trailing `./。` stripped, updates
     terminal title via OSC 0; at most 2 retitles after >=5 user messages, never
     overwrites a manual `/title`).
   - `minar call handoff` — request a fresh context window on the next turn.
   - `minar call status` — query live host session/context/token state as JSON.
-  - JSON `{...}`/`[...]` arguments are parsed automatically (plain text kept as string);
-    unknown tool names return `{"ok":false,"error":"unknown tool"}` (exit code 1).
+  - All payloads on `stdin` are sent verbatim as strings; unknown tool names
+    return `{"ok":false,"error":"unknown tool"}` (exit code 1).
   - If a turn ends without `done` or `need_human`, minar nudges the agent to keep
     working (capped at 2 consecutive no-tool nudges and 10 nudges total).
 - `-p` exit codes: `0` = `done`, `1` = failed to exec driver binary, `2` = bad args,
