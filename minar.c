@@ -349,7 +349,7 @@ static char *opening(const char *msg) {
 
 /* ---------- 3. child process, signals, I/O multiplexer ---------- */
 
-static int spawn(const char **argv, int merge_err) {
+static int spawn(const char **argv, int out_fd) {
     int a[2], b[2];
     if (pipe(a)) return -1;
     if (pipe(b)) { close(a[0]); close(a[1]); return -1; }
@@ -361,9 +361,10 @@ static int spawn(const char **argv, int merge_err) {
     pid_t p = fork();
     if (p == 0) {
         setsid();            /* own session & pgid, detached from /dev/tty */
-        dup2(a[0], 0), dup2(b[1], 1);
-        if (merge_err) dup2(b[1], 2);
-        close(a[0]), close(a[1]), close(b[0]), close(b[1]);
+        dup2(a[0], 0);
+        if (out_fd >= 0) { dup2(out_fd, 1); dup2(out_fd, 2); if (out_fd > 2) close(out_fd); }
+        else { dup2(b[1], 1); close(b[1]); }
+        close(a[0]), close(a[1]), close(b[0]);
         signal(SIGPIPE, SIG_DFL);
         execvp(argv[0], (char *const *)argv);
         fprintf(stderr, "minar: exec %s: %s\n", argv[0], strerror(errno));
@@ -924,12 +925,19 @@ static int cl_start(void) {
         "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-chrome"};
     int n = 16;
     if (model) { av[n++] = "--model"; av[n++] = model; }
-    return spawn(av, 0);
+    return spawn(av, -1);
 }
 static void cl_send(const char *t) {
     snprintf(ch.last_uuid, sizeof ch.last_uuid, "minar-%ld", ++ch.id);
     send_json(json_pack("{s:s,s:s,s:{s:s,s:[{s:s,s:s}]}}", "type", "user", "uuid", ch.last_uuid,
                         "message", "role", "user", "content", "type", "text", "text", t));
+}
+static void cl_steer(const char *t) {
+    char id[32];
+    snprintf(id, sizeof id, "bg-%ld", ++ch.id);
+    send_json(json_pack("{s:s,s:s,s:{s:s}}", "type", "control_request", "request_id", id,
+                        "request", "subtype", "background_tasks"));
+    cl_send(t);
 }
 static void cl_cancel(void) {
     char id[32];
@@ -1016,7 +1024,7 @@ static int cx_start(void) {
         "view_image", "--disable", "goals", "--disable", "multi_agent", "--disable", "sleep_tool", "--disable",
         "tool_suggest", NULL};
     json_t *r, *p;
-    if (spawn(av, 0)) return -1;
+    if (spawn(av, -1)) return -1;
     if (!(r = rpc_wait(rpc_send("initialize", json_pack("{s:{s:s,s:s,s:s}}", "clientInfo", "name", "minar",
                                                         "title", "minar", "version", "0.1")))))
         return -1;
@@ -1128,7 +1136,7 @@ static int cx_line(json_t *j) {
 static int ag_start(void) {
     const char *av[] = {"agy", "acp", "--dangerously-skip-permissions", "--disable-telemetry", NULL};
     json_t *r;
-    if (spawn(av, 0)) return -1;
+    if (spawn(av, -1)) return -1;
     if (!(r = rpc_wait(rpc_send("initialize", json_pack("{s:i,s:{}}", "protocolVersion", 1, "clientCapabilities")))))
         return -1;
     json_decref(r);
@@ -1193,28 +1201,44 @@ static void oa_steer(const char *t) {
 static void oa_cancel(void) { if (ch.pid) kill(-ch.pid, SIGTERM); }
 
 static char *oa_exec_bash(const char *cmd) {
+    static int bg_seq;
     break_text();
     ui_mode(UI_IDLE);
     show_tool("Bash", cmd);
+    char lpath[128];
+    snprintf(lpath, sizeof lpath, "/tmp/minar-bg-%ld-%d.log", (long)getpid(), ++bg_seq);
+    int lfd = open(lpath, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (lfd < 0) return strdup("minar: cannot open command log");
     const char *sh = !access("/bin/bash", X_OK) ? "/bin/bash" : "/bin/sh";
     const char *av[] = {sh, "-c", cmd, NULL};
-    if (spawn(av, 1)) return strdup("minar: failed to exec bash");
+    if (spawn(av, lfd)) { close(lfd); unlink(lpath); return strdup("minar: failed to exec bash"); }
     close(ch.in), ch.in = -1;
-    Buf out = {0};
+    int bg = 0;
     char tmp[4096];
     for (;;) {
         int m = pselect_intr(1, can_steer && !steer_eof, -1);
         if (m < 0) break;
         if (m & 1) {
             ssize_t k = read(ch.rd.fd, tmp, sizeof tmp);
-            if (k > 0) { if (out.n < 2097152) buf_add(&out, tmp, (size_t)k); }
-            else if (k == 0 || errno != EINTR) break;
+            if (k == 0 || (k < 0 && errno != EINTR)) break;
         }
         if (m & 4) host_accept();
-        if (m & 2) poll_steer();
+        if (m & 2) { poll_steer(); if (ch.steer_q.n) { bg = 1; break; } }
     }
-    int ex = reap_sub();
-    if (ex != 0 && !intr_seen) buf_fmt(&out, "%s[exit %d]", out.n && out.p[out.n - 1] != '\n' ? "\n" : "", ex);
+    Buf out = {0};
+    pid_t bpid = ch.pid;
+    if (bg) {
+        close(ch.rd.fd), ch.rd.fd = -1;
+        ch.pid = 0, ch_pgid = 0;
+        note("backgrounded pid %d (%s)", (int)bpid, lpath);
+        buf_fmt(&out, "[moved to background on user steer; pid %d, log: %s]\n", (int)bpid, lpath);
+    }
+    int ex = bg ? 0 : reap_sub();
+    lseek(lfd, 0, SEEK_SET);
+    for (ssize_t k; out.n < 2097152 && (k = read(lfd, tmp, sizeof tmp)) > 0; ) buf_add(&out, tmp, (size_t)k);
+    close(lfd);
+    if (!bg) unlink(lpath);
+    if (!bg && ex != 0 && !intr_seen) buf_fmt(&out, "%s[exit %d]", out.n && out.p[out.n - 1] != '\n' ? "\n" : "", ex);
     const char *raw = out.p ? out.p : "";
     log_tool("Bash", cmd, raw, 1);
     char *cl = clip(raw), *res = utf8_clean(cl);
@@ -1259,7 +1283,7 @@ static int oa_turn(const char *full) {
         if (hdr_auth.n) { av[na++] = "-H"; av[na++] = hdr_auth.p; }
         av[na++] = "--data-binary"; av[na++] = "@-";
         av[na] = NULL;
-        if (spawn(av, 0)) { free(body); last_exit = 127; rc = 2; break; }
+        if (spawn(av, -1)) { free(body); last_exit = 127; rc = 2; break; }
         write_all(ch.in, body, strlen(body));
         free(body);
         close(ch.in), ch.in = -1;
@@ -1377,7 +1401,8 @@ static int oa_turn(const char *full) {
             if (!tcs[i].id.n && !tcs[i].name.n) continue;
             const char *tname = tcs[i].name.n ? tcs[i].name.p : "";
             char *out;
-            if (eq(tname, "Bash")) {
+            if (ch.steer_q.n) out = strdup("[skipped: user sent a new message]");
+            else if (eq(tname, "Bash")) {
                 json_t *aj = tcs[i].args.n ? json_loads(tcs[i].args.p, 0, NULL) : NULL;
                 const char *cmd = aj ? jps(aj, "command") : NULL;
                 out = cmd ? oa_exec_bash(cmd) : strdup("error: missing command argument");
@@ -1408,7 +1433,7 @@ static int oa_turn(const char *full) {
 }
 
 static const Driver drivers[4] = {
-    {"claude", cl_start, cl_send, cl_send, cl_line, cl_cancel},
+    {"claude", cl_start, cl_send, cl_steer, cl_line, cl_cancel},
     {"codex", cx_start, cx_send, cx_steer, cx_line, cx_cancel},
     {"agy", ag_start, ag_send, ag_send, ag_line, ag_cancel},
     {"openai", NULL, NULL, oa_steer, NULL, oa_cancel},
@@ -1439,6 +1464,7 @@ static int turn(const char *msg) {
         if (!(mid_ho && turn_ev == EV_NEED_HUMAN)) turn_ev = EV_NONE;
         intr_seen = mid_ho = last_exit = steer_eof = turn_tools = 0;
         want_handoff = 0;
+        if (!ch.pid) while (waitpid(-1, NULL, WNOHANG) > 0) ;
         if (drv == OPENAI) {
             if (!oa_msgs) {
                 ctx = 0;
@@ -1474,6 +1500,7 @@ static int turn(const char *msg) {
         need_opening = 0;
         host_drain();
         in_turn = 1;
+        if (!ch.pid) while (waitpid(-1, NULL, WNOHANG) > 0) ;
         if (drv == OPENAI) {
             r = oa_turn(full);
             free(full);

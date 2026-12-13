@@ -88,7 +88,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   - `/status` — session, title, cwd, transcript, driver, ctx, limits, and cumulative token usage (input/cached/output)
   - `/quit` (or Ctrl-D)
   - Any other `/...` input is rejected instead of forwarded to the agent.
-- Mid-turn steering: in an interactive terminal, type a message (or `/status`) and press Enter while a turn is running to steer the active agent (`claude` queued `user` frame, `codex` `turn/steer`, `agy` mid-turn `session/prompt`).
+- Mid-turn steering: in an interactive terminal, type a message (or `/status`) and press Enter while a turn is running to steer the active agent (`claude` sends `background_tasks` control_request + queued `user` frame so running commands background immediately; `openai` immediately detaches any running `Bash` command to the background with a log file and delivers the steer; `codex` `turn/steer`; `agy` mid-turn `session/prompt`).
 - Ctrl-C in a turn sends the agent's own cancel and keeps the process;
   a second Ctrl-C sends it SIGTERM (third: SIGKILL). `SIGTERM`/`SIGHUP` to minar forwards `SIGTERM` to the child process group before exiting.
 

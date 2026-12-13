@@ -179,7 +179,11 @@ def claude():
             use({'type': 'text', 'text': 'First.'}, {'type': 'tool_use', 'id': 't4', 'name': 'Bash', 'input': {'command': 'x'}})
             res('t4', 'x-out'); use({'type': 'text', 'text': 'Second'})
         if 'STEERRACE' in t:
-            delta('working'); log(ev='waiting'); s = inp()
+            delta('working'); log(ev='waiting')
+            bg = inp()
+            assert bg.get('type') == 'control_request' and bg['request'].get('subtype') == 'background_tasks', bg
+            s = inp()
+            assert s.get('type') == 'user', s
             out({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'working'}]}})
             out({'type': 'result', 'subtype': 'success', 'is_error': False, 'queued_turn_count': 0,
                  'user_message_uuids': [m.get('uuid')], 'usage': {'input_tokens': 5, 'output_tokens': 2}, 'modelUsage': {}})
@@ -188,7 +192,11 @@ def claude():
             out({'type': 'result', 'subtype': 'success', 'is_error': False, 'queued_turn_count': 0,
                  'user_message_uuids': [s.get('uuid')], 'usage': {'input_tokens': 5, 'output_tokens': 2}, 'modelUsage': {}}); continue
         if 'STEER' in t:
-            delta('working...'); log(ev='waiting'); s = inp()
+            delta('working...'); log(ev='waiting')
+            bg = inp()
+            assert bg.get('type') == 'control_request' and bg['request'].get('subtype') == 'background_tasks', bg
+            s = inp()
+            assert s.get('type') == 'user', s
             stxt = s['message']['content'][0]['text']
             reply('working... -> ' + stxt, 'steered')
             delta(' -> ' + stxt); use({'type': 'text', 'text': 'working... -> ' + stxt})
@@ -1849,7 +1857,20 @@ class T(unittest.TestCase):
                 def send_ev(obj):
                     self.wfile.write(('data: ' + json.dumps(obj) + '\n\n').encode('utf-8'))
                     self.wfile.flush()
-                if mode['kind'] == 'mid_ho':
+                if mode['kind'] == 'bg_steer':
+                    if n == 1:
+                        send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'bg1', 'type': 'function',
+                                 'function': {'name': 'Bash', 'arguments': json.dumps({'command': 'echo started && sleep 30'})}}]}}]})
+                        send_ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 10}})
+                    elif n == 2:
+                        cmd = f'printf "%s" "pivoted ok" | "{MINAR}" call post && printf "%s" "ok" | "{MINAR}" call done'
+                        send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'bg2', 'type': 'function',
+                                 'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
+                        send_ev({'choices': [], 'usage': {'prompt_tokens': 200, 'completion_tokens': 10}})
+                    else:
+                        send_ev({'choices': [{'delta': {'content': 'done'}}]})
+                        send_ev({'choices': [], 'usage': {'prompt_tokens': 250, 'completion_tokens': 5}})
+                elif mode['kind'] == 'mid_ho':
                     if n == 1:
                         send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'c1', 'type': 'function',
                                  'function': {'name': 'Bash', 'arguments': '{"command":"echo step1"}'}}]}}]})
@@ -1953,6 +1974,68 @@ class T(unittest.TestCase):
                 self.assertIn('set --model', p4.stderr)
             finally:
                 b4.close()
+
+            # 5. Mid-turn steer immediately backgrounds a running Bash command (no 30s wait)
+            import pty, re, select
+            reqs.clear(); mode.update(kind='bg_steer', n=0)
+            b5 = Box(OPENAI_BASE_URL=base)
+            bg_pid, bg_log = None, None
+            try:
+                master, slave = pty.openpty()
+                env5 = dict(b5.env, TERM='xterm')
+                proc = subprocess.Popen([MINAR, '--driver', 'openai', '--model', 'test-r1'],
+                                        stdin=slave, stdout=slave, stderr=slave, env=env5, cwd=b5.cwd, close_fds=True)
+                os.close(slave)
+                buf = bytearray()
+                def drain(wait_for=None, timeout=6.0):
+                    end = time.time() + timeout
+                    while time.time() < end:
+                        r, _, _ = select.select([master], [], [], 0.05)
+                        if r:
+                            try:
+                                c = os.read(master, 4096)
+                                if not c: break
+                                buf.extend(c)
+                            except OSError: break
+                        if wait_for and wait_for in buf: return True
+                    return wait_for is None or wait_for in buf
+                try:
+                    self.assertTrue(drain(b'[openai]'), buf.decode('utf-8', 'replace'))
+                    time.sleep(0.1); drain(timeout=0.05)
+                    t0 = time.time()
+                    os.write(master, b'run slow\r')
+                    self.assertTrue(drain(b'echo started && sleep 30'), buf.decode('utf-8', 'replace'))
+                    time.sleep(0.2)
+                    os.write(master, b'pivot now\r')
+                    self.assertTrue(drain(b'pivoted ok'), buf.decode('utf-8', 'replace'))
+                    dt = time.time() - t0
+                    self.assertLess(dt, 6.0, f'openai steer blocked instead of backgrounding ({dt:.2f}s)')
+                    time.sleep(0.15)
+                    os.write(master, b'/quit\r')
+                    drain(timeout=3.0)
+                    proc.wait(timeout=10)
+                finally:
+                    os.close(master)
+                    if proc.poll() is None: proc.kill(); proc.wait()
+                out5 = buf.decode('utf-8', 'replace')
+                assert_clean(out5)
+                self.assertEqual(proc.returncode, 0, out5)
+                self.assertIn('[minar] backgrounded pid ', out5)
+                tmsgs = [m['content'] for m in reqs[1][1]['messages'] if m['role'] == 'tool']
+                self.assertTrue(tmsgs and '[moved to background on user steer;' in tmsgs[0] and 'started' in tmsgs[0], tmsgs)
+                m_bg = re.search(r'pid (\d+), log: ([^\]]+)', tmsgs[0])
+                self.assertIsNotNone(m_bg, tmsgs[0])
+                bg_pid, bg_log = int(m_bg.group(1)), m_bg.group(2)
+                um = [m['content'] for m in reqs[1][1]['messages'] if m['role'] == 'user']
+                self.assertEqual(um[-1], 'pivot now')
+            finally:
+                if bg_pid:
+                    try: os.killpg(bg_pid, signal.SIGKILL)
+                    except OSError: pass
+                if bg_log and os.path.exists(bg_log):
+                    try: os.unlink(bg_log)
+                    except OSError: pass
+                b5.close()
         finally:
             srv.shutdown(); srv.server_close()
 
