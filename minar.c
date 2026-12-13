@@ -185,7 +185,7 @@ static const Driver drivers[4];
 #define AGY (&drivers[2])
 #define OPENAI (&drivers[3])
 
-enum { UI_IDLE, UI_WAIT, UI_THINK, UI_TEXT };
+enum { UI_IDLE, UI_WAIT, UI_THINK };
 enum { EV_NONE, EV_DONE, EV_NEED_HUMAN };
 
 static const Driver *drv;
@@ -210,7 +210,7 @@ static struct {
 static long long ctx, win, base_in, base_cached, base_out, win_in, win_cached, win_out;
 static int need_opening;          /* 1: fresh session, 2: new context window */
 static volatile sig_atomic_t intr, ch_pgid;
-static int intr_seen, in_turn, mid_ho, streamed, steered, ansi, can_steer, steer_eof, one_shot;
+static int intr_seen, in_turn, mid_ho, steered, ansi, can_steer, steer_eof, one_shot;
 static int ui_st = UI_IDLE, ui_nl = 1;
 static Buf text;
 static Rd steer_rd = {.fd = 0};
@@ -241,14 +241,14 @@ static json_int_t now(void) { return (json_int_t)time(NULL); }
 static void ui_mode(int m) {
     if (ui_st == m) return;
     if (ui_st == UI_WAIT && ansi) { fputs("\r\033[K", stderr); fflush(stderr); }
-    else if (ui_st == UI_THINK || ui_st == UI_TEXT) {
+    else if (ui_st == UI_THINK) {
         if (ansi) fputs("\033[0m", stderr);
         if (!ui_nl) fputc('\n', stderr);
         fflush(stderr);
     }
     ui_st = m, ui_nl = 1;
     if (m == UI_WAIT && ansi) { fputs(MB_CUR_MAX > 1 ? "\033[90m…\033[0m" : "\033[90m...\033[0m", stderr); fflush(stderr); }
-    else if ((m == UI_THINK || m == UI_TEXT) && ansi) { fputs("\033[90;3m", stderr); fflush(stderr); }
+    else if (m == UI_THINK && ansi) { fputs("\033[90;3m", stderr); fflush(stderr); }
 }
 static void break_text(void) {
     if (text.n && text.p[text.n - 1] != '\n') buf_add(&text, "\n", 1);
@@ -264,13 +264,6 @@ static void note(const char *fmt, ...) {
     fputs(ansi ? "\033[0m\n" : "\n", stderr);
     fflush(stderr);
 }
-static void say(const char *s) {
-    if (!s || !*s) return;
-    ui_mode(UI_TEXT);
-    fputs(s, stderr);
-    fflush(stderr);
-    ui_nl = s[strlen(s) - 1] == '\n';
-}
 static void say_think(const char *s) {
     if (!s || !*s) return;
     break_text();
@@ -279,17 +272,8 @@ static void say_think(const char *s) {
     fflush(stderr);
     ui_nl = s[strlen(s) - 1] == '\n';
 }
-static void add_text(const char *s) {
-    if (s) { buf_add(&text, s, strlen(s)); if (!streamed) say(s); }
-}
-static void add_block(const char *s) {
-    if (s && text.n && text.p[text.n - 1] != '\n') {
-        buf_add(&text, "\n", 1);
-        if (!streamed && ui_st == UI_TEXT && !ui_nl) say("\n");
-    }
-    add_text(s);
-    if (streamed) ui_mode(UI_IDLE);
-}
+static void add_text(const char *s) { if (s) buf_add(&text, s, strlen(s)); }
+static void add_block(const char *s) { if (s && *s) { break_text(); add_text(s); } }
 static long long limit(int mid) {
     long long base = win ? win : (mid ? 1000000 : WIN_FALLBACK);
     return handoff_at < 1.0 ? (long long)(base * handoff_at) : (long long)handoff_at;
@@ -302,6 +286,14 @@ static void logj(json_t *o) {
     if (o && f) { json_dumpf(o, f, JSON_COMPACT); fputc('\n', f); }
     if (f) fclose(f);
     json_decref(o);
+}
+
+static void show_done(const char *s) {
+    if (!s || !*s) { note("done"); return; }
+    size_t n = strcspn(s, "\n");
+    int cut = s[n] != 0;
+    if (n > 80) { n = 80; while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--; cut = 1; }
+    note("done: %.*s%s", (int)n, s, cut ? (MB_CUR_MAX > 1 ? "…" : "...") : "");
 }
 
 static void show_tool(const char *name, const char *in) {
@@ -346,7 +338,7 @@ static char *opening(const char *msg) {
             "Skills: ./.agents/skills/*/SKILL.md (overrides ~/.minar/skills/*/SKILL.md) — read via Bash only when relevant; update in place, no progress logs. %s\n"
             "Host calls (via Bash; `%s call <tool>`, body via stdin e.g. `<<'EOF'`): "
             "only `post` reaches the user; your ordinary output reaches nobody (never repeat posted content there). "
-            "End every turn with `done` (stdin: what was finished & evidence — commit, test, or the answer given) "
+            "End every turn with `done` (stdin: brief 1-line evidence — e.g. commit, test, or answered) "
             "or `need_human` (stdin: what the user must give/decide, asked via `post` first; never for greetings or open-ended chat, never invent unasked work). "
             "Other tools: `title` (once topic is clear, <=30 chars, user's language), `handoff`, `status`.",
             need_opening == 1 ? "Session" : "New context window for session", sess_id,
@@ -702,7 +694,7 @@ static json_t *host_dispatch(json_t *req) {
     json_t *resp;
     if (eq(tool, "done")) {
         turn_ev = EV_DONE;
-        note("done%s%s", ctx_s ? ": " : "", ctx_s ? ctx_s : "");
+        show_done(ctx_s);
         resp = json_pack("{s:b,s:s}", "ok", 1, "tool", "done");
     } else if (eq(tool, "need_human")) {
         turn_ev = EV_NEED_HUMAN;
@@ -978,9 +970,7 @@ static int cl_line(json_t *j) {
     json_t *c, *u;
     size_t i;
     if (eq(t, "stream_event")) {
-        const char *dt = jps(j, "event.delta.type");
-        if (eq(dt, "text_delta")) { say(jps(j, "event.delta.text")); streamed = 1; }
-        else if (eq(dt, "thinking_delta")) say_think(jps(j, "event.delta.thinking"));
+        if (eq(jps(j, "event.delta.type"), "thinking_delta")) say_think(jps(j, "event.delta.thinking"));
     } else if (eq(t, "assistant")) {
         if ((u = jp(j, "message.usage"))) {
             long long ctok = jint(u, "input_tokens") + jint(u, "cache_creation_input_tokens") + jint(u, "cache_read_input_tokens");
@@ -1003,7 +993,6 @@ static int cl_line(json_t *j) {
                 slot[s].in = in;
             }
         }
-        streamed = 0;
     } else if (eq(t, "user")) {
         json_array_foreach(jp(j, "message.content"), i, c)
             if (eq(jps(c, "type"), "tool_result")) cl_tool_result(jps(c, "tool_use_id"), json_object_get(c, "content"));
@@ -1108,9 +1097,6 @@ static int cx_line(json_t *j) {
         ch.turn = sdup(jps(j, "result.turn.id"));
         if (intr_seen) cx_cancel();
         else cx_flush(0);
-    } else if (eq(m, "item/agentMessage/delta")) {
-        say(jps(j, "params.delta"));
-        streamed = 1;
     } else if (eq(m, "item/reasoning/summaryTextDelta") || eq(m, "item/reasoning/textDelta")) {
         say_think(jps(j, "params.delta"));
     } else if (eq(m, "item/reasoning/summaryPartAdded")) {
@@ -1118,7 +1104,7 @@ static int cx_line(json_t *j) {
     } else if (eq(m, "item/completed")) {
         it = jp(j, "params.item");
         t = jps(it, "type");
-        if (eq(t, "agentMessage")) { add_block(jps(it, "text")); streamed = 0; }
+        if (eq(t, "agentMessage")) add_block(jps(it, "text"));
         else if (eq(t, "commandExecution")) { show_tool("Bash", jps(it, "command")); log_tool("Bash", jps(it, "command"), jps(it, "aggregatedOutput"), 1); }
         else if (eq(t, "webSearch")) { show_tool("WebSearch", jps(it, "query")); log_tool("WebSearch", jps(it, "query"), "", 1); }
         else if (eq(t, "fileChange")) {
@@ -1333,7 +1319,7 @@ static int oa_turn(const char *full) {
                             } else json_array_append(rd_arr, re);
                         }
                         const char *ct = jps(dl, "content");
-                        if (ct && *ct) { say(ct); streamed = 1; buf_add(&cb, ct, strlen(ct)); buf_add(&text, ct, strlen(ct)); }
+                        if (ct && *ct) { buf_add(&cb, ct, strlen(ct)); buf_add(&text, ct, strlen(ct)); }
                         json_t *tca = json_object_get(dl, "tool_calls"), *tc;
                         size_t ti;
                         if (json_is_array(tca)) json_array_foreach(tca, ti, tc) {
@@ -1493,7 +1479,7 @@ static int turn(const char *msg) {
         text.n = 0;
         ch.steer_q.n = 0;
         if (can_steer) steer_rd.len = steer_rd.off = steer_rd.scan = 0;
-        streamed = need_opening = 0;
+        need_opening = 0;
         host_drain();
         in_turn = 1;
         if (drv == OPENAI) {
@@ -1732,6 +1718,7 @@ static void scan_transcript(const char *path, int show, char **label_out, char *
             if (!preview && show && tool) {
                 if (eq(tool, "post") && s && *s)
                     fprintf(stderr, "%s%s", s, s[strlen(s) - 1] == '\n' ? "" : "\n");
+                else if (eq(tool, "done")) show_done(s);
                 else note("%s%s%s", tool, s && *s ? ": " : "", s && *s ? s : "");
             }
         }

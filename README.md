@@ -52,8 +52,8 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   calls receive a synchronous JSON response (`{"ok":true,...}`) and non-query
   calls are logged to the JSONL transcript (`{"t":"host", ...}`):
   - `minar call post` — deliver a message (from `stdin`) to the user on `stdout`
-    (ordinary assistant text is rendered dimmed on `stderr` like reasoning
-    summary and does not reach `stdout`).
+    (ordinary assistant text is not displayed in the terminal; only `post` reaches
+    the user).
   - `minar call done` — mark the turn finished & verified (optional evidence on
     `stdin`; requires at least one `post` in the current turn).
   - `minar call need_human` — non-blocking pause for a real user decision

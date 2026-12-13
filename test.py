@@ -111,7 +111,7 @@ def claude():
             assert r_pstdin.returncode == 0, r_pstdin.stdout
             r_cliarg = subprocess.run([os.environ['MINAR_BIN'], 'call', 'post', 'disallowed'], stdin=subprocess.DEVNULL, capture_output=True, text=True)
             assert r_cliarg.returncode == 2 and 'body on stdin' in r_cliarg.stderr, (r_cliarg.returncode, r_cliarg.stderr)
-            r4 = emit('done', 'checked')
+            r4 = emit('done', 'checked ' + 'x' * 100)
             assert r4.returncode == 0, r4.stdout
             delta('internal monologue only'); use({'type': 'text', 'text': 'internal monologue only'}); fin(5); continue
         if 'NH_WITH_WORK' in t:
@@ -797,8 +797,8 @@ class T(unittest.TestCase):
                 self.assertEqual(len(b.starts()), 1, d)
                 self.assertTrue(any(cancel[d](e['msg']) for e in b.events(ev='recv')), d)
                 self.assertEqual(b.prompts()[1], 'after')
-                self.assertIn('partial', err)
                 self.assertNotIn('partial', out)
+                self.assertNotIn('partial', err)
                 self.assertIn('Hello from ' + d, out)
                 self.assertFalse(b.events(ev='sigterm'))
             finally: b.close()
@@ -1389,12 +1389,14 @@ class T(unittest.TestCase):
                 ('handoff', None),
                 ('post', '{"raw":true}'),
                 ('post', 'line1\nline2'),
-                ('done', 'checked'),
+                ('done', 'checked ' + 'x' * 100),
             ])
-            # Posted replies go to stdout; ordinary assistant text stays weakened on stderr only
+            # Posted replies go to stdout; ordinary assistant text is hidden; long done is clipped to 1 line
             self.assertIn('{"raw":true}\nline1\nline2\n', r.stdout)
             self.assertNotIn('internal monologue only', r.stdout)
-            self.assertIn('internal monologue only', r.stderr)
+            self.assertNotIn('internal monologue only', r.stderr)
+            self.assertIn('[minar] done: checked ' + 'x' * 72, r.stderr)
+            self.assertNotIn('x' * 80, r.stderr)
         finally:
             b.close()
 
@@ -1895,8 +1897,8 @@ class T(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.strip(), 'Hello from openai')
                 self.assertIn('think more', r.stderr)
-                self.assertIn('internal scratchpad', r.stderr)
                 self.assertNotIn('internal scratchpad', r.stdout)
+                self.assertNotIn('internal scratchpad', r.stderr)
                 # Tool header appears before host side-effect note
                 self.assertLess(r.stderr.index('Bash: echo oa-ok'), r.stderr.index('[minar] done: verified'))
                 self.assertEqual(len(reqs), 2)
