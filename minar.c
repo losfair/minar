@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <jansson.h>
 #include <locale.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -58,6 +59,10 @@ static char *cat(const char *a, const char *b) {
  * line (valid until the next call), 0 on EOF, -1 when a signal interrupted. */
 typedef struct { int fd; char *b; size_t len, off, cap; } Rd;
 
+static int rd_has_line(Rd *r) {
+    return r->len > r->off && memchr(r->b + r->off, '\n', r->len - r->off) != NULL;
+}
+
 static int rd_line(Rd *r, char **out) {
     for (;;) {
         char *nl = r->len > r->off ? memchr(r->b + r->off, '\n', r->len - r->off) : NULL;
@@ -102,6 +107,7 @@ typedef struct {
     const char *name;
     int (*start)(void);           /* spawn + handshake */
     void (*send)(const char *);   /* start a turn */
+    void (*steer)(const char *);  /* mid-turn steer */
     int (*line)(json_t *);        /* 0 continue, 1 turn done, 2 turn failed */
     void (*cancel)(void);
 } Driver;
@@ -117,12 +123,14 @@ static const unsigned char minar_src[] = {
 #include "minar_source.inc"
 };
 #endif
-static struct { pid_t pid; int in; Rd rd; long id, turn_req; char *thread, *turn; } ch;
+static struct { pid_t pid; int in; Rd rd; long id, turn_req; char *thread, *turn; Buf steer_q; } ch;
 static long long ctx, win, base_in, base_cached, base_out, win_in, win_cached, win_out;
 static int need_opening;          /* 1: fresh session, 2: new context window */
 static volatile sig_atomic_t intr;
 static int intr_seen, in_turn, cancelled, streamed, last_nl = 1, ansi, waiting_dot, thinking, think_nl = 1;
-static Buf text;                  /* assistant text of the current turn */
+static int can_steer, steer_eof;
+static Buf text, steer_buf;       /* assistant text of current turn; mid-turn stdin buffer */
+static void status(void);
 static struct { char *id, *name, *in; } slot[SLOTS];
 
 static int eq(const char *a, const char *b) { return a && !strcmp(a, b); }
@@ -301,6 +309,28 @@ static void free_skills(Skills *s) {
     s->v = NULL, s->n = 0;
 }
 
+static char *expand_skill(const char *l) {
+    size_t clen = strcspn(l + 1, " \t");
+    Skills sk = load_skills();
+    for (size_t i = 0; i < sk.n; i++) {
+        if (strlen(sk.v[i].name) == clen && !strncmp(sk.v[i].name, l + 1, clen)) {
+            size_t blen = 0;
+            char *body = slurp(sk.v[i].path, &blen);
+            const char *rest = l + 1 + clen + strspn(l + 1 + clen, " \t");
+            Buf m = {0};
+            buf_fmt(&m, "<skill name=\"%s\" path=\"%s\">\n%.*s%s</skill>\n%s",
+                    sk.v[i].name, sk.v[i].path, (int)blen, body ? body : "",
+                    blen && body && body[blen - 1] == '\n' ? "" : "\n",
+                    *rest ? rest : "Follow the skill instructions above.");
+            free(body);
+            free_skills(&sk);
+            return m.p;
+        }
+    }
+    free_skills(&sk);
+    return NULL;
+}
+
 /* Pointer header prepended to the first user message of a context window. */
 static char *opening(const char *msg) {
     Buf proj = {0}, skb = {0}, mem = {0}, o = {0};
@@ -418,8 +448,8 @@ static void close_child(void) {
     kill(ch.pid, SIGTERM);
     while (waitpid(ch.pid, &st, 0) < 0 && errno == EINTR) ;
 done:
-    free(ch.thread), free(ch.turn);
-    ch.pid = 0, ch.thread = ch.turn = NULL;
+    free(ch.thread), free(ch.turn), free(ch.steer_q.p);
+    ch.pid = 0, ch.thread = ch.turn = NULL, ch.steer_q = (Buf){0};
     base_in += win_in, base_cached += win_cached, base_out += win_out;
     win_in = win_cached = win_out = 0;
     slot_flush();
@@ -444,11 +474,60 @@ static void handle_intr(void) {
     }
 }
 
+static void handle_steer_line(char *l) {
+    size_t n = strlen(l);
+    while (n && (l[n - 1] == '\r' || l[n - 1] == ' ' || l[n - 1] == '\t')) l[--n] = 0;
+    while (*l == ' ' || *l == '\t') l++;
+    if (!*l) return;
+    if (eq(l, "/status")) { status(); return; }
+    char *expanded = NULL;
+    if (l[0] == '/' && !(expanded = expand_skill(l))) {
+        note("finish or Ctrl-C this turn before %.*s (only /status or /<skill> mid-turn)",
+             (int)strcspn(l, " \t"), l);
+        return;
+    }
+    if (!last_nl) { putchar('\n'); fflush(stdout); last_nl = 1; }
+    add_history(l);
+    logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", l));
+    note("steered: %s", l);
+    drv->steer(expanded ? expanded : l);
+    free(expanded);
+}
+
+static void poll_steer(void) {
+    char tmp[4096];
+    ssize_t k = read(0, tmp, sizeof tmp);
+    if (k <= 0) {
+        if (k == 0 || (errno != EINTR && errno != EAGAIN)) steer_eof = 1;
+        return;
+    }
+    buf_add(&steer_buf, tmp, (size_t)k);
+    char *p = steer_buf.p, *end = steer_buf.p + steer_buf.n, *nl;
+    while ((nl = memchr(p, '\n', (size_t)(end - p)))) {
+        *nl = 0;
+        handle_steer_line(p);
+        p = nl + 1;
+    }
+    size_t rem = (size_t)(end - p);
+    if (rem) memmove(steer_buf.p, p, rem);
+    steer_buf.n = rem;
+    if (steer_buf.p) steer_buf.p[rem] = 0;
+}
+
 static json_t *read_msg(void) {
     char *l;
     json_t *j;
     for (int r;;) {
         handle_intr();
+        if (in_turn && can_steer && !steer_eof && !rd_has_line(&ch.rd)) {
+            struct pollfd pf[2] = {{ch.rd.fd, POLLIN, 0}, {0, POLLIN, 0}};
+            int pr = poll(pf, 2, -1);
+            if (pr < 0) { if (errno == EINTR) continue; return NULL; }
+            if (pf[1].revents & (POLLIN | POLLHUP)) {
+                poll_steer();
+                if (!(pf[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            }
+        }
         if (!(r = rd_line(&ch.rd, &l))) return NULL;
         if (r > 0 && (j = json_loads(l, 0, NULL))) return j;   /* skip non-JSON noise */
     }
@@ -600,6 +679,7 @@ static int cl_line(json_t *j) {
             fprintf(stderr, "[minar] claude error: %s\n", r ? r : jps(j, "subtype") ? jps(j, "subtype") : "?");
             return 2;
         }
+        if (jint(j, "queued_turn_count") > 0) return 0;   /* late steer queued another turn */
         return 1;
     }
     return 0;
@@ -628,8 +708,18 @@ static int cx_start(void) {
 }
 static void cx_send(const char *t) {
     free(ch.turn), ch.turn = NULL;
+    ch.steer_q.n = 0;
     ch.turn_req = rpc_send("turn/start", json_pack("{s:s,s:[{s:s,s:s}]}", "threadId", ch.thread,
                                                    "input", "type", "text", "text", t));
+}
+static void cx_steer(const char *t) {
+    if (ch.turn)
+        rpc_send("turn/steer", json_pack("{s:s,s:s,s:[{s:s,s:s}]}", "threadId", ch.thread,
+                                         "expectedTurnId", ch.turn, "input", "type", "text", "text", t));
+    else {
+        if (ch.steer_q.n) buf_add(&ch.steer_q, "\n", 1);
+        buf_add(&ch.steer_q, t, strlen(t));
+    }
 }
 static void cx_cancel(void) {   /* without a turn id yet, sent once turn/start answers */
     if (ch.turn) rpc_send("turn/interrupt", json_pack("{s:s,s:s}", "threadId", ch.thread, "turnId", ch.turn));
@@ -639,10 +729,11 @@ static int cx_line(json_t *j) {
     json_t *id = json_object_get(j, "id"), *it;
     if (id && m) { reverse(j); return 0; }
     if (id) {
-        if (json_integer_value(id) != ch.turn_req) return 0;
+        if (json_integer_value(id) != ch.turn_req) { rpc_error(j); return 0; }
         if (rpc_error(j)) return 2;
         ch.turn = sdup(jps(j, "result.turn.id"));
         if (cancelled) cx_cancel();
+        else if (ch.steer_q.n) { cx_steer(ch.steer_q.p); ch.steer_q.n = 0; }
     } else if (eq(m, "item/agentMessage/delta")) {
         say(jps(j, "params.delta"));
         streamed = 1;
@@ -704,12 +795,12 @@ static int ag_line(json_t *j) {
     json_t *id = json_object_get(j, "id"), *u = jp(j, "params.update"), *ro;
     if (id && m) { reverse(j); return 0; }
     if (id) {
-        if (json_integer_value(id) != ch.turn_req) return 0;
         if ((u = jp(j, "result.usage"))) {
             win_in += jint(u, "inputTokens") + jint(u, "cachedReadTokens") + jint(u, "cachedWriteTokens");
             win_cached += jint(u, "cachedReadTokens");
             win_out += jint(u, "outputTokens");
         }
+        if (json_integer_value(id) != ch.turn_req) return 0;
         return rpc_error(j) ? 2 : 1;
     }
     if (!eq(m, "session/update")) return 0;
@@ -734,9 +825,9 @@ static int ag_line(json_t *j) {
 }
 
 static const Driver drivers[3] = {
-    {"claude", cl_start, cl_send, cl_line, cl_cancel},
-    {"codex", cx_start, cx_send, cx_line, cx_cancel},
-    {"agy", ag_start, ag_send, ag_line, ag_cancel},
+    {"claude", cl_start, cl_send, cl_send, cl_line, cl_cancel},
+    {"codex", cx_start, cx_send, cx_steer, cx_line, cx_cancel},
+    {"agy", ag_start, ag_send, ag_send, ag_line, ag_cancel},
 };
 
 /* ---------- 5. turns, REPL, main ---------- */
@@ -756,7 +847,7 @@ static int turn(const char *msg) {
     }
     char *full = need_opening ? opening(msg) : strdup(msg);
     logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", msg));
-    text.n = streamed = cancelled = intr = intr_seen = need_opening = thinking = 0;
+    text.n = steer_buf.n = streamed = cancelled = intr = intr_seen = need_opening = thinking = 0;
     in_turn = last_nl = think_nl = 1;
     drv->send(full);
     free(full);
@@ -881,27 +972,11 @@ static char **complete(const char *t, int start, int end) {
 }
 
 static int run_skill(const char *l) {
-    size_t clen = strcspn(l + 1, " \t");
-    Skills sk = load_skills();
-    for (size_t i = 0; i < sk.n; i++) {
-        if (strlen(sk.v[i].name) == clen && !strncmp(sk.v[i].name, l + 1, clen)) {
-            size_t blen = 0;
-            char *body = slurp(sk.v[i].path, &blen);
-            const char *rest = l + 1 + clen + strspn(l + 1 + clen, " \t");
-            Buf m = {0};
-            buf_fmt(&m, "<skill name=\"%s\" path=\"%s\">\n%.*s%s</skill>\n%s",
-                    sk.v[i].name, sk.v[i].path, (int)blen, body ? body : "",
-                    blen && body && body[blen - 1] == '\n' ? "" : "\n",
-                    *rest ? rest : "Follow the skill instructions above.");
-            free(body);
-            free_skills(&sk);
-            int r = turn(m.p);
-            free(m.p);
-            return r;
-        }
-    }
-    free_skills(&sk);
-    return -1;
+    char *m = expand_skill(l);
+    if (!m) return -1;
+    int r = turn(m);
+    free(m);
+    return r;
 }
 
 static int dispatch(char *l) {
@@ -998,6 +1073,7 @@ int main(int argc, char **argv) {
     }
     if (isatty(0)) {
         char pbuf[160];
+        can_steer = 1;
         rl_readline_name = "minar";
         rl_outstream = stderr;
         rl_attempted_completion_function = complete;

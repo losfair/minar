@@ -52,6 +52,13 @@ def claude():
         if 'MULTI' in t:
             use({'type': 'text', 'text': 'First.'}, {'type': 'tool_use', 'id': 't4', 'name': 'Bash', 'input': {'command': 'x'}})
             res('t4', 'x-out'); use({'type': 'text', 'text': 'Second'})
+        if 'STEER' in t:
+            delta('working...'); log(ev='waiting'); s = inp()
+            stxt = s['message']['content'][0]['text']
+            delta(' -> ' + stxt); use({'type': 'text', 'text': 'working... -> ' + stxt})
+            out({'type': 'result', 'subtype': 'success', 'is_error': False,
+                 'usage': {'input_tokens': 10, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0, 'output_tokens': 5},
+                 'modelUsage': {'claude-x': {'contextWindow': WIN}}}); continue
         if 'SLOW' in t:
             delta('partial'); log(ev='waiting'); c = inp()
             out({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': c['request_id']}})
@@ -84,6 +91,15 @@ def codex():
             out({'id': 900, 'method': 'item/commandExecution/requestApproval', 'params': {}}); inp()
             def done(st): out({'method': 'turn/completed', 'params': {'turn': {'id': turn, 'status': st}}})
             if 'HANG' in t: hang()
+            if 'STEER' in t:
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'working...'}})
+                log(ev='waiting'); s = inp()
+                assert s.get('method') == 'turn/steer' and s['params']['expectedTurnId'] == turn, s
+                stxt = s['params']['input'][0]['text']
+                out({'id': s['id'], 'result': {'turnId': turn}})
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': ' -> ' + stxt}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'working... -> ' + stxt}}})
+                done('completed'); continue
             if 'SLOW' in t:
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'partial'}})
                 log(ev='waiting'); c = inp(); out({'id': c['id'], 'result': {}}); done('interrupted'); continue
@@ -119,6 +135,16 @@ def agy():
                 {'optionId': 'rej', 'kind': 'reject_once'}, {'optionId': 'yes', 'kind': 'allow_once'}]}}); inp()
             out({'jsonrpc': '2.0', 'id': 501, 'method': 'fs/read_text_file', 'params': {}}); inp()
             if 'HANG' in t: hang()
+            if 'STEER' in t:
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'working...'}})
+                log(ev='waiting'); s = inp()
+                assert s.get('method') == 'session/prompt', s
+                stxt = s['params']['prompt'][0]['text']
+                ok({'stopReason': 'end_turn', 'usage': {'inputTokens': 10, 'cachedReadTokens': 2, 'cachedWriteTokens': 0, 'outputTokens': 3}})
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': ' -> ' + stxt}})
+                out({'jsonrpc': '2.0', 'id': s['id'], 'result': {'stopReason': 'end_turn',
+                     'usage': {'inputTokens': 20, 'cachedReadTokens': 4, 'cachedWriteTokens': 0, 'outputTokens': 7}}})
+                continue
             if 'SLOW' in t:
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'partial'}})
                 log(ev='waiting'); inp(); ok({'stopReason': 'cancelled'}); continue
@@ -792,6 +818,63 @@ class T(unittest.TestCase):
                 self.assertEqual(len(asst), 1)
                 self.assertEqual(asst[0]['text'], expected_ans)
                 self.assertNotIn(expected_think, asst[0]['text'])
+            finally:
+                b.close()
+
+    def test_pty_mid_turn_steer_all_drivers(self):
+        import pty, select
+        for drv in ('claude', 'codex', 'agy'):
+            b = Box()
+            try:
+                master, slave = pty.openpty()
+                env = b.env.copy()
+                env['TERM'] = 'xterm-256color'
+                env['LANG'] = 'C.UTF-8'
+                proc = subprocess.Popen([MINAR, '--driver', drv], stdin=slave, stdout=slave, stderr=slave, env=env, cwd=b.cwd, close_fds=True)
+                os.close(slave)
+                buf = bytearray()
+                def drain(wait_for=None, timeout=5.0):
+                    end = time.time() + timeout
+                    while time.time() < end:
+                        r, _, _ = select.select([master], [], [], 0.05)
+                        if r:
+                            try:
+                                chunk = os.read(master, 4096)
+                                if not chunk: break
+                                buf.extend(chunk)
+                            except OSError:
+                                break
+                        if wait_for and wait_for in buf:
+                            return True
+                    return wait_for is None or wait_for in buf
+                try:
+                    self.assertTrue(drain(('[' + drv + ']').encode()), buf.decode('utf-8', 'replace'))
+                    os.write(master, b'STEER task\r')
+                    b.wait_ev(ev='waiting')
+                    # Type a mid-turn steering message while the agent is blocked
+                    os.write(master, b'pivot now\r')
+                    self.assertTrue(drain(b'-> pivot now'), buf.decode('utf-8', 'replace'))
+                    time.sleep(0.15)
+                    if drv == 'agy':
+                        # Verify both detached + steered usage were summed (10+2+20+4=36, cached 6, out 10)
+                        os.write(master, b'/status\r')
+                        self.assertTrue(drain(b'tokens input 36 cached 6 output 10'), buf.decode('utf-8', 'replace'))
+                    os.write(master, b'/quit\r')
+                    drain(timeout=3.0)
+                    proc.wait(timeout=10)
+                finally:
+                    os.close(master)
+                    if proc.poll() is None:
+                        proc.kill(); proc.wait()
+                out = buf.decode('utf-8', 'replace')
+                assert_clean(out)
+                self.assertEqual(proc.returncode, 0, f'{drv}: {out}')
+                self.assertIn('[minar] steered: pivot now', out)
+                recs = b.records()
+                users = [x['text'] for x in recs if x['t'] == 'user']
+                self.assertEqual(users, ['STEER task', 'pivot now'], drv)
+                asst = [x['text'] for x in recs if x['t'] == 'assistant']
+                self.assertEqual(asst, ['working... -> pivot now'], drv)
             finally:
                 b.close()
 

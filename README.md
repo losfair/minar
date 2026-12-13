@@ -43,6 +43,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   - `/<skill> [prompt]` — invoke an installed skill directly (Tab-completed)
   - `/quit` (or Ctrl-D)
   - Any other `/...` input is rejected instead of forwarded to the agent.
+- Mid-turn steering: in an interactive terminal, type a message (or `/status` / `/<skill>`) and press Enter while a turn is running to steer the active agent (`claude` queued `user` frame, `codex` `turn/steer`, `agy` mid-turn `session/prompt`).
 - Ctrl-C in a turn sends the agent's own cancel and keeps the process;
   a second Ctrl-C sends it SIGTERM.
 
