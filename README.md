@@ -25,27 +25,32 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 ## Use
 
     minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume ID] [-p PROMPT]
+    minar call <tool> [arg...]
     minar --source
 
 - `--source`: print the embedded comment-stripped, whitespace-compacted `minar.c`
   so the agent can inspect its own runtime on demand via `Bash` (0 context cost otherwise).
-
 - No `--model`: each agent's default model.
 - `--handoff-at`: below 1 it is a fraction of the window the agent reports
   (200000 if it reports none); 1 or more is an absolute token count. When the
   last turn's context reaches it, the next message opens a new window.
-- Turn-end contract (inspired by `monoid`): the agent ends every reply with a
-  final `[done]` or `[need_human]` line.
-  - No terminal state → minar automatically nudges it to keep working (resetting
-    the consecutive no-tool counter on tool progress; capped at 2 consecutive
-    no-tool nudges and 10 nudges total).
-  - `[need_human]` → non-blocking: minar shows the question (user can answer
-    anytime via mid-turn steering) and keeps the agent running on all unblocked
-    work; only if the agent repeats `[need_human]` with no unblocked work left
-    does minar pause for human input (staying alive even in `-p` mode until the
-    human replies and the task reaches `[done]`, or stdin closes / Ctrl-C).
-- `-p` exit codes: `0` = `[done]`, `1` = driver error / missing binary, `2` = bad args,
-  `3` = stopped without `[done]` (unanswered `[need_human]` EOF or nudge cap reached),
+- `call`: generic host-tool RPC client invoked by the agent via `Bash` to call
+  host tools over a local `AF_UNIX` socket (`MINAR_SOCK`, auto-injected with
+  `MINAR_BIN`). Calls receive a synchronous JSON response (`{"ok":true,...}`) and
+  non-query calls are logged to the JSONL transcript (`{"t":"host", ...}`):
+  - `minar call done "<evidence>"` — mark the turn finished & verified.
+  - `minar call need_human "<question>"` — non-blocking question shown immediately
+    to the user (who can answer anytime via mid-turn steering); the agent keeps
+    working on unblocked tasks and only pauses for human input when truly blocked
+    (staying alive even in `-p` mode until the human replies and calls `done`, or
+    stdin closes / Ctrl-C).
+  - `minar call handoff` — request a fresh context window on the next turn.
+  - `minar call status` — query live host session/context/token state as JSON.
+  - `minar call <tool> [arg...]` — call any custom host tool/event (JSON `{...}`/`[...]` args are parsed automatically, plain text kept as string).
+  - If a turn ends without `done` or `need_human`, minar nudges the agent to keep
+    working (capped at 2 consecutive no-tool nudges and 10 nudges total).
+- `-p` exit codes: `0` = `done`, `1` = driver error / missing binary, `2` = bad args,
+  `3` = stopped without `done` (unanswered `need_human` EOF or nudge cap reached),
   `130` = interrupted by Ctrl-C.
 - Automatic recovery: when the agent crashes or stops with a turn error
   (outage, overload, quota exhaustion), minar retries indefinitely with
@@ -69,7 +74,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
     ~/.minar/digest.md               global memory, injected into each new window (8 KB hint, cut at 16 KB)
     ~/.minar/projects/<name>.md      per-project notes, only listed by name (hint over 24 KB)
     ~/.minar/skills/<name>/SKILL.md  global Agent Skills (listed by path on open; project-local .agents/skills/<name>/SKILL.md overrides; agent reads via Bash)
-    ~/.minar/sessions/<id>.jsonl     transcript: {"t":"meta|user|tool|assistant", ...}
+    ~/.minar/sessions/<id>.jsonl     transcript: {"t":"meta|user|tool|assistant|host", ...}
     ~/.minar/history                 interactive REPL line history (libedit)
 
 minar never writes the memory files; the agent maintains them with `Bash`.

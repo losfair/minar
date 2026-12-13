@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <editline/readline.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <jansson.h>
 #include <locale.h>
 #include <signal.h>
@@ -13,13 +14,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define OUT_MAX 32768      /* tool.out kept as head 16 KB + tail 16 KB */
+#define HOST_MAX 262144    /* max bytes for one host event frame */
 #define SLOTS 32           /* claude: pending parallel tool_use */
 #define DIGEST_SOFT 8192
 #define DIGEST_HARD 16384
@@ -174,12 +179,13 @@ static const Driver drivers[3];
 #define AGY (&drivers[2])
 
 enum { UI_IDLE, UI_WAIT, UI_THINK, UI_TEXT };
+enum { EV_NONE, EV_DONE, EV_NEED_HUMAN };
 
 static const Driver *drv;
 static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
-static int last_exit, turn_tools;
-static char *sess_id, *sess_path, *digest_path, *proj_dir, *skills_dir, *hist_path, *ccwd, cwd[4096], self_bin[4096];
+static int last_exit, turn_tools, host_fd = -1, turn_ev, want_handoff;
+static char *sess_id, *sess_path, *digest_path, *proj_dir, *skills_dir, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
 #ifdef MINAR_HAS_SOURCE
 static const unsigned char minar_src[] = {
 #include "minar_source.inc"
@@ -195,7 +201,7 @@ static struct {
 static long long ctx, win, base_in, base_cached, base_out, win_in, win_cached, win_out;
 static int need_opening;          /* 1: fresh session, 2: new context window */
 static volatile sig_atomic_t intr, ch_pgid;
-static int intr_seen, in_turn, streamed, steered, steered_now, ansi, can_steer, steer_eof, one_shot;
+static int intr_seen, in_turn, streamed, steered, ansi, can_steer, steer_eof, one_shot;
 static int ui_st = UI_IDLE, ui_nl = 1;
 static Buf text;
 static Rd steer_rd = {.fd = 0};
@@ -399,14 +405,17 @@ static char *opening(const char *msg) {
 #ifdef MINAR_HAS_SOURCE
     buf_fmt(&src_hint, " Source: `%s --source`.", self_bin);
 #endif
-    buf_fmt(&o, "[minar] %s %s. Transcript: %s (JSONL: meta|user|tool|assistant; sessions in ~/.minar/sessions/).%s\n"
+    buf_fmt(&o, "[minar] %s %s. Transcript: %s (JSONL: meta|user|tool|assistant|host; sessions in ~/.minar/sessions/).%s\n"
             "Tools: Bash, WebSearch. Memory: %s (<=8 KB), ~/.minar/projects/<name>.md (<=24 KB, on demand); update in place, no progress logs. %s\n"
-            "End every reply with `[done]` (all requested work finished & verified) or `[need_human]` (blocked on a real decision); otherwise keep working.\n%s%s%s---\n",
+            "Host calls (via Bash): `%s call done \"<evidence>\"` (all requested work finished & verified), "
+            "`%s call need_human \"<question>\"` (blocked on a real decision; non-blocking, continue unblocked work), "
+            "`%s call handoff`, `%s call status`, or `%s call <tool> [arg]`.\n%s%s%s---\n",
             need_opening == 1 ? "Session" : "New context window for session", sess_id, sess_path,
             src_hint.p ? src_hint.p : "", digest_path,
             need_opening == 1
                 ? "Search transcripts via Bash (tail/rg)."
                 : "Read needed context from the transcript tail (and earlier decisions) via Bash before acting.",
+            self_bin, self_bin, self_bin, self_bin, self_bin,
             proj.p ? proj.p : "", skb.p ? skb.p : "", mem.p ? mem.p : "");
     buf_add(&o, msg, strlen(msg));
     free(src_hint.p), free(proj.p), free(skb.p), free(mem.p);
@@ -489,6 +498,7 @@ static void on_sigint(int s) { (void)s; intr++; }
 static void on_term(int s) {
     pid_t p = (pid_t)ch_pgid;
     if (p > 0) { if (kill(-p, SIGTERM) < 0) kill(p, SIGTERM); }
+    if (sock_path[0]) unlink(sock_path);
     signal(s, SIG_DFL);
     raise(s);
 }
@@ -539,6 +549,7 @@ static int pselect_intr(int want_child, int want_stdin, int timeout_sec) {
         FD_ZERO(&rfds);
         int nfds = 0;
         if (want_child) { FD_SET(ch.rd.fd, &rfds); nfds = ch.rd.fd + 1; }
+        if (want_child && host_fd >= 0) { FD_SET(host_fd, &rfds); if (host_fd + 1 > nfds) nfds = host_fd + 1; }
         if (want_stdin) { FD_SET(0, &rfds); if (!nfds) nfds = 1; }
         int pr = pselect(nfds, nfds ? &rfds : NULL, NULL, NULL, tp, &old);
         if (pr < 0) {
@@ -546,7 +557,9 @@ static int pselect_intr(int want_child, int want_stdin, int timeout_sec) {
             sigprocmask(SIG_SETMASK, &old, NULL);
             return -1;
         }
-        int mask = (want_child && FD_ISSET(ch.rd.fd, &rfds) ? 1 : 0) | (want_stdin && FD_ISSET(0, &rfds) ? 2 : 0);
+        int mask = (want_child && FD_ISSET(ch.rd.fd, &rfds) ? 1 : 0)
+                 | (want_stdin && FD_ISSET(0, &rfds) ? 2 : 0)
+                 | (want_child && host_fd >= 0 && FD_ISSET(host_fd, &rfds) ? 4 : 0);
         sigprocmask(SIG_SETMASK, &old, NULL);
         return mask;
     }
@@ -565,7 +578,8 @@ static void handle_steer(char *l) {
     add_history(cl);
     logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cl));
     note("steered: %s", cl);
-    steered = steered_now = 1;
+    steered = 1;
+    if (turn_ev == EV_NEED_HUMAN) turn_ev = EV_NONE;
     drv->steer(cl);
     free(cl);
 }
@@ -589,6 +603,168 @@ static json_t *parse_line(char *l) {
     return json_loads(l, 0, NULL);
 }
 
+static int sock_send(int fd, json_t *j) {
+    char *s = j ? json_dumps(j, JSON_COMPACT) : NULL;
+    json_decref(j);
+    if (!s) return -1;
+    size_t n = strlen(s);
+    s = realloc(s, n + 2);
+    s[n] = '\n';
+    const char *p = s;
+    size_t rem = n + 1;
+    int err = 0;
+    while (rem) {
+        ssize_t k = write(fd, p, rem);
+        if (k > 0) p += k, rem -= (size_t)k;
+        else if (!(k < 0 && errno == EINTR)) { err = -1; break; }
+    }
+    free(s);
+    return err;
+}
+
+static char *sock_recv(int fd) {
+    Buf b = {0};
+    char tmp[4096];
+    for (ssize_t k; b.n < HOST_MAX && !memchr(b.p ? b.p : "", '\n', b.n); ) {
+        k = read(fd, tmp, sizeof tmp);
+        if (k > 0) buf_add(&b, tmp, (size_t)k);
+        else if (!(k < 0 && errno == EINTR)) break;
+    }
+    char *nl = b.p ? memchr(b.p, '\n', b.n) : NULL;
+    if (nl) *nl = 0;
+    return b.p;
+}
+
+static json_t *host_dispatch(json_t *req) {
+    const char *tool = jps(req, "tool");
+    json_t *arg = json_object_get(req, "arg");
+    const char *tx = json_string_value(arg);
+    if (!tool || !*tool) return json_pack("{s:b,s:s}", "ok", 0, "error", "missing tool");
+    if (eq(tool, "status"))
+        return json_pack("{s:b,s:s,s:s,s:s,s:s,s:s?,s:I,s:I,s:I,s:{s:I,s:I,s:I}}",
+                         "ok", 1, "tool", "status", "session", sess_id, "transcript", sess_path,
+                         "driver", drv->name, "model", model, "ctx", (json_int_t)ctx,
+                         "window", (json_int_t)win, "handoff_at", (json_int_t)limit(),
+                         "tokens", "input", (json_int_t)(base_in + win_in),
+                         "cached", (json_int_t)(base_cached + win_cached),
+                         "output", (json_int_t)(base_out + win_out));
+    if (eq(tool, "need_human") && (!arg || (tx && !*tx)))
+        return json_pack("{s:b,s:s}", "ok", 0, "error", "need_human requires a message");
+    char *ct = utf8_clean(tool), *ctx_s = tx && *tx ? utf8_clean(tx) : NULL;
+    json_t *rec = json_pack("{s:s,s:I,s:s}", "t", "host", "ts", now(), "tool", ct);
+    if (ctx_s) json_object_set_new(rec, "arg", json_string(ctx_s));
+    else if (arg) json_object_set(rec, "arg", arg);
+    logj(rec);
+    json_t *resp;
+    if (eq(ct, "done")) {
+        turn_ev = EV_DONE;
+        note("done%s%s", ctx_s ? ": " : "", ctx_s ? ctx_s : "");
+        resp = json_pack("{s:b,s:s}", "ok", 1, "tool", "done");
+    } else if (eq(ct, "need_human")) {
+        turn_ev = EV_NEED_HUMAN;
+        note("need_human: %s (type anytime to reply)", ctx_s ? ctx_s : "(json)");
+        resp = json_pack("{s:b,s:s,s:s}", "ok", 1, "tool", "need_human", "note",
+                         "shown to user; continue unblocked work now, or end turn when fully blocked");
+    } else if (eq(ct, "handoff")) {
+        want_handoff = 1;
+        note("handoff requested by agent");
+        resp = json_pack("{s:b,s:s,s:s}", "ok", 1, "tool", "handoff", "note",
+                         "next turn will open a fresh context window");
+    } else {
+        note("host %s%s%s", ct, ctx_s ? ": " : "", ctx_s ? ctx_s : "");
+        resp = json_pack("{s:b,s:s}", "ok", 1, "tool", ct);
+    }
+    free(ct), free(ctx_s);
+    return resp;
+}
+
+static void host_accept(void) {
+    int cfd = accept(host_fd, NULL, NULL);
+    if (cfd < 0) return;
+    struct timeval tv = {2, 0};
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    char *line = sock_recv(cfd);
+    json_t *req = line ? parse_line(line) : NULL;
+    free(line);
+    sock_send(cfd, req ? host_dispatch(req) : json_pack("{s:b,s:s}", "ok", 0, "error", "invalid json"));
+    json_decref(req);
+    close(cfd);
+}
+
+static void host_init(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp || strlen(tmp) > 64) tmp = "/tmp";
+    snprintf(sock_path, sizeof sock_path, "%s/minar-%ld.sock", tmp, (long)getpid());
+    unlink(sock_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0 || fd >= FD_SETSIZE) { if (fd >= 0) close(fd); sock_path[0] = 0; return; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct sockaddr_un sa = {0};
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) || listen(fd, 16)) {
+        close(fd), unlink(sock_path), sock_path[0] = 0;
+        return;
+    }
+    host_fd = fd;
+    setenv("MINAR_SOCK", sock_path, 1);
+    setenv("MINAR_BIN", self_bin, 1);
+}
+
+static void host_close(void) {
+    if (host_fd >= 0) { close(host_fd); host_fd = -1; }
+    if (sock_path[0]) { unlink(sock_path); sock_path[0] = 0; }
+}
+
+static int cmd_call(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
+    if (argc < 1 || !argv[0][0]) { fputs("usage: minar call <tool> [arg...]\n", stderr); return 2; }
+    const char *sp = getenv("MINAR_SOCK");
+    if (!sp || !*sp || strlen(sp) >= sizeof((struct sockaddr_un){0}).sun_path) {
+        fputs("minar call: MINAR_SOCK is not set\n", stderr);
+        return 2;
+    }
+    Buf pl = {0};
+    for (int i = 1; i < argc; i++) {
+        if (i > 1) buf_add(&pl, " ", 1);
+        buf_add(&pl, argv[i], strlen(argv[i]));
+    }
+    char *ct = utf8_clean(argv[0]);
+    json_t *req = json_pack("{s:s}", "tool", ct);
+    free(ct);
+    if (pl.n) {
+        json_t *d = (pl.p[0] == '{' || pl.p[0] == '[') ? json_loads(pl.p, 0, NULL) : NULL;
+        if (d) json_object_set_new(req, "arg", d);
+        else { char *ca = utf8_clean(pl.p); json_object_set_new(req, "arg", json_string(ca)); free(ca); }
+    }
+    free(pl.p);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) { perror("minar call: socket"); json_decref(req); return 1; }
+    struct timeval tv = {10, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_un sa = {0};
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sp);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa)) {
+        fprintf(stderr, "minar call: connect %s: %s\n", sp, strerror(errno));
+        close(fd), json_decref(req);
+        return 1;
+    }
+    int werr = sock_send(fd, req);
+    shutdown(fd, SHUT_WR);
+    char *line = sock_recv(fd);
+    close(fd);
+    if (werr || !line) { fputs("minar call: no response from host\n", stderr); free(line); return 1; }
+    puts(line);
+    json_t *resp = json_loads(line, 0, NULL);
+    free(line);
+    int ok = resp && json_is_true(json_object_get(resp, "ok"));
+    json_decref(resp);
+    return ok ? 0 : 1;
+}
+
 static json_t *read_msg(void) {
     char *l;
     json_t *j;
@@ -597,6 +773,7 @@ static json_t *read_msg(void) {
         if (rd_pop(&ch.rd, &l)) { if ((j = parse_line(l))) return j; continue; }
         int m = pselect_intr(1, in_turn && can_steer && !steer_eof && !intr_seen, -1);
         if (m < 0) return NULL;
+        if (m & 4) host_accept();
         if (m & 1) {
             int f = rd_feed(&ch.rd);
             if (f == 0) return rd_tail(&ch.rd, &l) ? parse_line(l) : NULL;
@@ -967,22 +1144,6 @@ static const Driver *find_driver(const char *n) {
     return NULL;
 }
 
-/* Check whether the last non-empty line starts or ends with [done] or [need_human]. */
-static int has_tag(const char *p, size_t len, const char *tag) {
-    size_t tl = strlen(tag);
-    return len >= tl && (!strncmp(p, tag, tl) || !strncmp(p + len - tl, tag, tl));
-}
-static int end_state(const char *s, size_t n) {
-    while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
-    if (!n) return 0;
-    size_t i = n;
-    while (i && s[i - 1] != '\n') i--;
-    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '*' || s[i] == '`')) i++;
-    while (n > i && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '*' || s[n - 1] == '`' || s[n - 1] == '.')) n--;
-    if (has_tag(s + i, n - i, "[done]")) return 1;
-    if (has_tag(s + i, n - i, "[need_human]")) return 2;
-    return 0;
-}
 static char *nudge_body(const char *prompt, const char *cmsg) {
     if (!need_opening || steered) return strdup(prompt);
     Buf b = {0};
@@ -992,13 +1153,14 @@ static char *nudge_body(const char *prompt, const char *cmsg) {
 
 static int turn(const char *msg) {
     char *cmsg = utf8_clean(msg), *next = NULL;
-    int rc = 1, r = 2, logged = 0, backoff = 0, nudges = 0, total_nudges = 0, nh_nudged = 0;
-    steered = steered_now = 0;
+    int rc = 1, r = 2, logged = 0, backoff = 0, nudges = 0, total_nudges = 0;
+    steered = 0;
     for (int attempt = 0;; attempt++) {
         json_t *j;
         r = 0;
         if (attempt == 0) intr = 0;
-        intr_seen = last_exit = steer_eof = turn_tools = steered_now = 0;
+        intr_seen = last_exit = steer_eof = turn_tools = 0;
+        turn_ev = EV_NONE, want_handoff = 0;
         if (!ch.pid) {
             ctx = win = 0;
             if (drv->start()) {
@@ -1034,36 +1196,32 @@ static int turn(const char *msg) {
             logj(json_pack("{s:s,s:I,s:s,s:I}", "t", "assistant", "ts", now(), "text", text.n ? text.p : "", "ctx", (json_int_t)ctx));
         if (r == 1) {
             backoff = 0;
-            if (ch.pid && ctx >= limit()) {
-                note("ctx %lld >= %lld: next message opens a new window", ctx, limit());
+            if (ch.pid && (want_handoff || ctx >= limit())) {
+                if (ctx >= limit()) note("ctx %lld >= %lld: next message opens a new window", ctx, limit());
                 close_child();
             }
             if (intr_seen || intr) { rc = 130; break; }
-            int st = end_state(text.p, text.n);
-            if (st == 1) { rc = 0; break; }          /* [done] */
-            if (st == 2) {                           /* [need_human]: do unblocked work first; wait only when truly blocked */
-                if (!nh_nudged || steered_now) {
-                    nh_nudged = 1, nudges = 0;
-                    next = nudge_body("[minar] [need_human] shown; user can steer anytime. Continue unblocked work now; "
-                                      "end with `[done]`, or repeat `[need_human]` only if fully blocked.", cmsg);
-                    note("[need_human] shown; continuing unblocked work (type anytime to reply)");
-                    continue;
-                }
+            if (turn_ev == EV_DONE) { rc = 0; break; }
+            if (turn_ev == EV_NEED_HUMAN) {
                 if (!one_shot) { rc = 0; break; }    /* REPL prompt itself waits for the human */
-                note("blocked on [need_human]; waiting for reply (Ctrl-D/Ctrl-C to stop)");
+                note("blocked on need_human; waiting for reply (Ctrl-D/Ctrl-C to stop)");
                 char *reply = read_line(1);
                 if (!reply) { rc = intr ? 130 : 3; note("stopped waiting for human input"); break; }
                 free(cmsg);
                 cmsg = utf8_clean(reply);
                 free(reply);
-                logged = nh_nudged = nudges = total_nudges = steered = 0;
+                logged = nudges = total_nudges = steered = 0;
                 continue;
             }
             if (turn_tools > 0) nudges = 0;
             if (++nudges > 2 || ++total_nudges > 10) { rc = 3; break; }
-            next = nudge_body("[minar] No `[done]`/`[need_human]` state. Keep working if anything remains; "
-                              "end with `[done]` (verified) or `[need_human]` (truly blocked).", cmsg);
-            note("no [done]/[need_human]; nudging (%d/2)", nudges);
+            Buf nb = {0};
+            buf_fmt(&nb, "[minar] No host call received. Keep working if anything remains; "
+                         "run `%s call done \"<evidence>\"` (verified) or `%s call need_human \"<question>\"` (truly blocked).",
+                    self_bin, self_bin);
+            next = nudge_body(nb.p, cmsg);
+            free(nb.p);
+            note("no host call (done/need_human); nudging (%d/2)", nudges);
             continue;
         }
         close_child();
@@ -1106,6 +1264,7 @@ static void status(void) {
 
 static void usage(void) {
     fputs("usage: minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume ID] [-p PROMPT]\n"
+          "       minar call <tool> [arg...]\n"
           "       minar --source\n"
           "REPL: /handoff [prompt]  /switch <driver> [model]  /status  /quit\n", stderr);
     exit(2);
@@ -1212,6 +1371,7 @@ static int dispatch(char *l) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && eq(argv[1], "--source")) return print_source();
+    if (argc >= 2 && eq(argv[1], "call")) return cmd_call(argc - 2, argv + 2);
     setlocale(LC_CTYPE, "");
     ansi = isatty(2);
     ssize_t rl = readlink("/proc/self/exe", self_bin, sizeof self_bin - 1);
@@ -1270,6 +1430,7 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+    host_init();
     note("session %s (%s)", sess_id, drv->name);
 
     if (isatty(0)) {
@@ -1286,6 +1447,7 @@ int main(int argc, char **argv) {
         int r = turn(prompt);
         if (isatty(0)) write_history(hist_path);
         close_child();
+        host_close();
         free(steer_rd.b);
         return r;
     }
@@ -1296,6 +1458,7 @@ int main(int argc, char **argv) {
     }
     if (isatty(0)) write_history(hist_path);
     close_child();
+    host_close();
     free(steer_rd.b);
     return 0;
 }

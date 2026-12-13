@@ -10,9 +10,12 @@ MINAR = os.path.abspath(sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1]
                         else os.environ.get('MINAR_BIN', os.path.join(HERE, 'minar')))
 
 FAKE = r'''
-import json, os, re, signal, sys
+import json, os, re, signal, subprocess, sys
 drv = os.path.basename(sys.argv[0])
 LOG, WIN = os.environ['FAKE_LOG'], int(os.environ.get('FAKE_WIN', '1000000'))
+
+def emit(*args, stdin=None):
+    return subprocess.run([os.environ['MINAR_BIN'], 'call', *args], input=stdin, capture_output=True, text=True)
 
 def log(**k):
     k.update(pid=os.getpid(), drv=drv)
@@ -69,16 +72,33 @@ def claude():
             out({'type': 'result', 'subtype': 'success', 'is_error': False,
                  'usage': {'input_tokens': k, 'cache_creation_input_tokens': k * 2, 'cache_read_input_tokens': k * 4, 'output_tokens': 17},
                  'modelUsage': mu})
-        if 'SAMELINE_DONE' in t:
-            msg = 'All finished. [done]'
+        if 'HOST_EVENTS' in t:
+            r_st = emit('status')
+            assert r_st.returncode == 0 and '"driver":"claude"' in r_st.stdout, r_st.stdout
+            r_bad = emit('need_human')
+            assert r_bad.returncode == 1 and '"ok":false' in r_bad.stdout, (r_bad.returncode, r_bad.stdout)
+            r1 = emit('progress', 'step 1 done')
+            assert r1.returncode == 0 and '"ok":true' in r1.stdout, r1.stdout
+            r2 = emit('metric', '{"loss":0.25}')
+            assert r2.returncode == 0 and '"ok":true' in r2.stdout, r2.stdout
+            r3 = emit('handoff')
+            assert r3.returncode == 0 and '"ok":true' in r3.stdout, r3.stdout
+            r4 = emit('done', 'all checked')
+            assert r4.returncode == 0, r4.stdout
+            delta('events ok'); use({'type': 'text', 'text': 'events ok'}); fin(5); continue
+        if 'NH_WITH_WORK' in t:
+            r = emit('need_human', 'which port?')
+            assert r.returncode == 0, r.stdout
+            use({'type': 'tool_use', 'id': 'tnh0', 'name': 'Bash', 'input': {'command': 'emit need_human'}})
+            res('tnh0', r.stdout)
+            use({'type': 'tool_use', 'id': 'tnhw', 'name': 'Bash', 'input': {'command': 'unblocked prep'}})
+            res('tnhw', 'done prep')
+            msg = 'Asked and finished unblocked prep.'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
-        if 'SAMELINE_NH' in t:
-            msg = 'Which port? [need_human]'
-            delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
-        if 'TOOL_NO_TAG' in t or ('No `[done]`/`[need_human]` state' in t and os.environ.get('FAKE_TOOL_NOTAG')):
+        if 'TOOL_NO_TAG' in t or ('No host call received' in t and os.environ.get('FAKE_TOOL_NOTAG')):
             use({'type': 'tool_use', 'id': 'tnt', 'name': 'Bash', 'input': {'command': 'check'}})
             res('tnt', 'ok')
-            msg = 'checked, still no tag'
+            msg = 'checked, still no event'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if 'BLOCKSTDIN' in t:
             pass
@@ -92,22 +112,26 @@ def claude():
                 res('tn%d' % nudge_step, 'ok')
                 msg = 'finished step %d, next step soon' % nudge_step
                 delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
-            msg = 'all 3 steps complete\n[done]'
+            emit('done', 'all 3 steps')
+            msg = 'all 3 steps complete'
             nudge_step = 0
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if 'NEED_HUMAN' in t:
-            msg = 'Which port should I bind?\n[need_human] choose port'
+            emit('need_human', 'choose port')
+            msg = 'Which port should I bind?'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
-        if '[need_human] shown; user can steer anytime' in t:
+        if 'need_human shown; user can steer anytime' in t:
             use({'type': 'tool_use', 'id': 'tnh1', 'name': 'Bash', 'input': {'command': 'prep unblocked'}})
             res('tnh1', 'prepped')
-            msg = 'Prepped everything else; still need port.\n[need_human] choose port'
+            emit('need_human', 'choose port')
+            msg = 'Prepped everything else; still need port.'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if t.strip() == '8080':
-            msg = 'Bound port 8080.\n[done]'
+            emit('done', 'bound 8080')
+            msg = 'Bound port 8080.'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
-        if 'STUBBORN' in t or 'No `[done]`/`[need_human]` state' in t:
-            msg = 'just chatting without state'
+        if 'STUBBORN' in t or 'No host call received' in t:
+            msg = 'just chatting without event'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if 'HANG' in t: delta('hanging'); hang()
         if 'PROGCRASH' in t:
@@ -131,13 +155,15 @@ def claude():
             out({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'working'}]}})
             out({'type': 'result', 'subtype': 'success', 'is_error': False, 'queued_turn_count': 0,
                  'user_message_uuids': [m.get('uuid')], 'usage': {'input_tokens': 5, 'output_tokens': 2}, 'modelUsage': {}})
-            delta('after-steer\n[done]'); use({'type': 'text', 'text': 'after-steer\n[done]'})
+            emit('done', 'steerrace')
+            delta('after-steer'); use({'type': 'text', 'text': 'after-steer'})
             out({'type': 'result', 'subtype': 'success', 'is_error': False, 'queued_turn_count': 0,
                  'user_message_uuids': [s.get('uuid')], 'usage': {'input_tokens': 5, 'output_tokens': 2}, 'modelUsage': {}}); continue
         if 'STEER' in t:
             delta('working...'); log(ev='waiting'); s = inp()
             stxt = s['message']['content'][0]['text']
-            delta(' -> ' + stxt + '\n[done]'); use({'type': 'text', 'text': 'working... -> ' + stxt + '\n[done]'})
+            emit('done', 'steered')
+            delta(' -> ' + stxt); use({'type': 'text', 'text': 'working... -> ' + stxt})
             out({'type': 'result', 'subtype': 'success', 'is_error': False,
                  'usage': {'input_tokens': 10, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0, 'output_tokens': 5},
                  'modelUsage': {'claude-x': {'contextWindow': WIN}}}); continue
@@ -153,7 +179,8 @@ def claude():
             use({'type': 'tool_use', 'id': 'ts1', 'name': 'Bash', 'input': {'command': 'echo emoji'}})
             sys.stdout.write('{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ts1","content":"cut \\ud83d ok"}]}}\n')
             sys.stdout.flush()
-            delta('hi\n[done]'); use({'type': 'text', 'text': 'hi\n[done]'})
+            emit('done', 'surrogate')
+            delta('hi'); use({'type': 'text', 'text': 'hi'})
             sys.stdout.write('{"type":"result","subtype":"success","is_error":false,"result":"done \\ud83d","usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{}}\n')
             sys.stdout.flush(); continue
         if 'NULOUT' in t:
@@ -165,8 +192,9 @@ def claude():
         if 'THINK' in t:
             out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'plan: '}}})
             out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'check claude'}}})
-        delta('Hello '); delta('from claude\n[done]')
-        use({'type': 'text', 'text': 'Hello from claude\n[done]'})
+        emit('done', 'ok')
+        delta('Hello '); delta('from claude')
+        use({'type': 'text', 'text': 'Hello from claude'})
         fin()
 
 def codex():
@@ -202,8 +230,9 @@ def codex():
                 t2 = 'tu-%d' % m2['id']
                 out({'id': m2['id'], 'result': {'turn': {'id': t2}}})
                 stxt = m2['params']['input'][0]['text']
-                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'both:' + stxt.replace('\n', '|') + '\n[done]'}})
-                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'both:' + stxt.replace('\n', '|') + '\n[done]'}}})
+                emit('done', 'both')
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'both:' + stxt.replace('\n', '|')}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'both:' + stxt.replace('\n', '|')}}})
                 out({'method': 'turn/completed', 'params': {'turn': {'id': t2, 'status': 'completed'}}}); continue
             if 'STEERREFUSE' in t:
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'first'}})
@@ -217,8 +246,9 @@ def codex():
                 t2 = 'tu-%d' % m2['id']
                 out({'id': m2['id'], 'result': {'turn': {'id': t2}}})
                 stxt = m2['params']['input'][0]['text']
-                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'recovered:' + stxt + '\n[done]'}})
-                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'recovered:' + stxt + '\n[done]'}}})
+                emit('done', 'recovered')
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'recovered:' + stxt}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'recovered:' + stxt}}})
                 out({'method': 'turn/completed', 'params': {'turn': {'id': t2, 'status': 'completed'}}}); continue
             if 'STEER' in t:
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'working...'}})
@@ -226,8 +256,9 @@ def codex():
                 assert s.get('method') == 'turn/steer' and s['params']['expectedTurnId'] == turn, s
                 stxt = s['params']['input'][0]['text']
                 out({'id': s['id'], 'result': {'turnId': turn}})
-                out({'method': 'item/agentMessage/delta', 'params': {'delta': ' -> ' + stxt + '\n[done]'}})
-                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'working... -> ' + stxt + '\n[done]'}}})
+                emit('done', 'steered')
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': ' -> ' + stxt}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'working... -> ' + stxt}}})
                 done('completed'); continue
             if 'SLOW' in t:
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'partial'}})
@@ -242,8 +273,9 @@ def codex():
                 out({'method': 'item/reasoning/summaryTextDelta', 'params': {'delta': 'step 1'}})
                 out({'method': 'item/reasoning/summaryPartAdded', 'params': {'summaryIndex': 1}})
                 out({'method': 'item/reasoning/summaryTextDelta', 'params': {'delta': 'step 2'}})
-            for d in ('Hello ', 'from codex\n[done]'): out({'method': 'item/agentMessage/delta', 'params': {'delta': d}})
-            out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'Hello from codex\n[done]'}}})
+            emit('done', 'ok')
+            for d in ('Hello ', 'from codex'): out({'method': 'item/agentMessage/delta', 'params': {'delta': d}})
+            out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'Hello from codex'}}})
             out({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
                 'last': {'inputTokens': n},
                 'total': {'inputTokens': n * 5, 'cachedInputTokens': n * 3, 'outputTokens': 23},
@@ -278,7 +310,8 @@ def agy():
                 out({'jsonrpc': '2.0', 'id': s['id'], 'error': {'code': -32000, 'message': 'busy'}})
                 upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'ct1', 'status': 'completed', 'name': 'Bash',
                      'rawInput': {'command': 'true'}, 'rawOutput': {'output': 'ok'}})
-                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'part2\n[done]'}})
+                emit('done', 'steererr')
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'part2'}})
                 ok({'stopReason': 'end_turn', 'usage': {'inputTokens': 5, 'cachedReadTokens': 0, 'cachedWriteTokens': 0, 'outputTokens': 2}})
                 continue
             if 'STEER' in t:
@@ -287,7 +320,8 @@ def agy():
                 assert s.get('method') == 'session/prompt', s
                 stxt = s['params']['prompt'][0]['text']
                 ok({'stopReason': 'end_turn', 'usage': {'inputTokens': 10, 'cachedReadTokens': 2, 'cachedWriteTokens': 0, 'outputTokens': 3}})
-                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': ' -> ' + stxt + '\n[done]'}})
+                emit('done', 'steered')
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': ' -> ' + stxt}})
                 out({'jsonrpc': '2.0', 'id': s['id'], 'result': {'stopReason': 'end_turn',
                      'usage': {'inputTokens': 20, 'cachedReadTokens': 4, 'cachedWriteTokens': 0, 'outputTokens': 7}}})
                 continue
@@ -307,7 +341,8 @@ def agy():
             if 'THINK' in t:
                 upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'gemini '}})
                 upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'reasoning summary'}})
-            for d in ('Hello ', 'from agy\n[done]'):
+            emit('done', 'ok')
+            for d in ('Hello ', 'from agy'):
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': d}})
             upd({'sessionUpdate': 'usage_update', 'used': n, 'size': WIN})
             ok({'stopReason': 'end_turn', 'usage': {
@@ -420,14 +455,15 @@ class T(unittest.TestCase):
         self.assertEqual(p.stdout.count('Hello from claude'), 2, p.stdout)   # streamed once, not repeated
         self.assertIn('ctx 5000 handoff at 750000 window 1000000', p.stdout)
         r = b.records()
-        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'assistant', 'user', 'tool', 'assistant'])
+        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'host', 'assistant', 'user', 'tool', 'host', 'assistant'])
         self.assertEqual(r[0]['driver'], 'claude'); self.assertIsNone(r[0]['model']); self.assertEqual(r[0]['cwd'], b.cwd)
         self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('WebSearch', 'q two', 'two-out'))
         self.assertEqual((r[3]['name'], r[3]['in'], r[3]['out']), ('Bash', 'echo one', 'one-out'))
-        self.assertEqual((r[4]['text'], r[4]['ctx']), ('Hello from claude\n[done]', 100))
-        big = r[6]['out']
+        self.assertEqual((r[4]['tool'], r[4]['arg']), ('done', 'ok'))
+        self.assertEqual((r[5]['text'], r[5]['ctx']), ('Hello from claude', 100))
+        big = r[7]['out']
         self.assertEqual(big, 'A' * 16384 + '\n...[omitted 7232 bytes]...\n' + 'B' * 16384)
-        self.assertEqual(r[7]['ctx'], 5000)
+        self.assertEqual(r[9]['ctx'], 5000)
         self.assertEqual(len(b.events(ev='eof')), 1)    # /quit closed stdin
 
     def test_env_override_kept(self):
@@ -461,11 +497,11 @@ class T(unittest.TestCase):
         self.assertEqual(p.stdout.count('Hello from codex'), 2, p.stdout)
         self.assertIn('ctx 777 handoff at 750000 window 1000000', p.stdout)
         r = b.records()
-        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'assistant', 'user', 'tool', 'tool', 'assistant'])
+        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'host', 'assistant', 'user', 'tool', 'tool', 'host', 'assistant'])
         self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('Bash', 'ls', 'file.txt\n'))
         self.assertEqual((r[3]['name'], r[3]['in']), ('WebSearch', 'weather'))
-        self.assertEqual(len(r[6]['out']), 32768 + len('\n...[omitted 7232 bytes]...\n'))
-        self.assertEqual((r[4]['text'], r[4]['ctx'], r[8]['ctx']), ('Hello from codex\n[done]', 100, 777))
+        self.assertEqual(len(r[7]['out']), 32768 + len('\n...[omitted 7232 bytes]...\n'))
+        self.assertEqual((r[5]['text'], r[5]['ctx'], r[10]['ctx']), ('Hello from codex', 100, 777))
 
     def test_codex_model(self):
         self.b.run('--driver', 'codex', '--model', 'gpt-x', '-p', 'hi')
@@ -490,11 +526,11 @@ class T(unittest.TestCase):
         self.assertEqual(p.stdout.count('Hello from agy'), 2, p.stdout)
         self.assertIn('ctx 4242 handoff at 750000 window 1000000', p.stdout)
         r = b.records()
-        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'assistant', 'user', 'tool', 'assistant'])
+        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'host', 'assistant', 'user', 'tool', 'host', 'assistant'])
         self.assertEqual(r[0]['model'], 'gem-9')
         self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('Bash', 'ls', 'file.txt'))
-        self.assertIn('[omitted 7232 bytes]', r[5]['out'])
-        self.assertEqual((r[3]['text'], r[6]['ctx']), ('Hello from agy\n[done]', 4242))
+        self.assertIn('[omitted 7232 bytes]', r[6]['out'])
+        self.assertEqual((r[4]['text'], r[8]['ctx']), ('Hello from agy', 4242))
 
     def test_agy_no_model(self):
         self.b.run('--driver', 'agy', '-p', 'hi')
@@ -507,7 +543,7 @@ class T(unittest.TestCase):
                 p = b.run('--driver', d, '-p', 'MULTI')
                 self.assertEqual(p.returncode, 0, p.stderr)
                 a = [r for r in b.records() if r['t'] == 'assistant'][0]
-                self.assertEqual(a['text'], 'First.\nSecond\nHello from ' + d + '\n[done]')
+                self.assertEqual(a['text'], 'First.\nSecond\nHello from ' + d)
             finally: b.close()
 
     def test_agy_tool_names(self):
@@ -607,14 +643,14 @@ class T(unittest.TestCase):
         with open(path, 'a') as f: f.write('{"t":"us')        # crash mid-write
         self.assertEqual(b.run('--resume', sid, '-p', 'again').returncode, 0)
         with open(path) as f: lines = f.read().split('\n')
-        self.assertEqual(lines[3], '{"t":"us')
-        self.assertEqual([json.loads(l)['t'] for l in lines[4:] if l], ['meta', 'user', 'assistant'])
+        self.assertEqual(lines[4], '{"t":"us')
+        self.assertEqual([json.loads(l)['t'] for l in lines[5:] if l], ['meta', 'user', 'host', 'assistant'])
 
     def test_print_and_resume(self):
         b = self.b
         p = b.run('-p', 'hello')
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout, 'Hello from claude\n[done]\n')
+        self.assertEqual(p.stdout, 'Hello from claude\n')
         sid = b.sessions()[0][:-6]
         self.assertIn(sid, p.stderr)
         self.assertEqual(b.events(ev='eof')[0]['pid'], b.starts()[0]['pid'])
@@ -623,7 +659,7 @@ class T(unittest.TestCase):
         self.assertEqual(b.sessions(), [sid + '.jsonl'])
         last = b.prompts(b.starts()[1]['pid'])[0]
         self.assertTrue(last.startswith('[minar] New context window for session ' + sid) and last.endswith('---\nagain'))
-        self.assertEqual([r['t'] for r in b.records()], ['meta', 'user', 'assistant'] * 2)
+        self.assertEqual([r['t'] for r in b.records()], ['meta', 'user', 'host', 'assistant'] * 2)
         self.assertEqual(b.run('--resume', 'nope', '-p', 'x').returncode, 1)
 
     def test_missing_binary(self):
@@ -899,9 +935,9 @@ class T(unittest.TestCase):
 
     def test_reasoning_summary_all_drivers(self):
         cases = [
-            ('claude', 'plan: check claude', 'Hello from claude\n[done]'),
-            ('codex', 'step 1\nstep 2', 'Hello from codex\n[done]'),
-            ('agy', 'gemini reasoning summary', 'Hello from agy\n[done]'),
+            ('claude', 'plan: check claude', 'Hello from claude'),
+            ('codex', 'step 1\nstep 2', 'Hello from codex'),
+            ('agy', 'gemini reasoning summary', 'Hello from agy'),
         ]
         for drv, expected_think, expected_ans in cases:
             b = Box()
@@ -971,7 +1007,7 @@ class T(unittest.TestCase):
                 users = [x['text'] for x in recs if x['t'] == 'user']
                 self.assertEqual(users, ['STEER task', 'pivot now'], drv)
                 asst = [x['text'] for x in recs if x['t'] == 'assistant']
-                self.assertEqual(asst, ['working... -> pivot now\n[done]'], drv)
+                self.assertEqual(asst, ['working... -> pivot now'], drv)
             finally:
                 b.close()
 
@@ -1085,7 +1121,7 @@ class T(unittest.TestCase):
                 r = b.run('--driver', drv, '-p', 'CRASHONCE do task')
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
                 self.assertIn('retrying in 1s (attempt 1, handoff', r.stderr)
-                self.assertEqual(r.stdout.strip(), 'Hello from ' + drv + '\n[done]')
+                self.assertEqual(r.stdout.strip(), 'Hello from ' + drv)
                 sts = b.starts()
                 self.assertEqual(len(sts), 2, drv)
                 p2 = b.prompts(sts[1]['pid'])[0]
@@ -1093,7 +1129,7 @@ class T(unittest.TestCase):
                 self.assertIn('Previous attempt failed.', p2)
                 self.assertTrue(p2.endswith('\nCRASHONCE do task'), p2[-80:])
                 types = [x['t'] for x in b.records()]
-                self.assertEqual(types, ['meta', 'user', 'tool', 'meta', 'assistant'], drv)
+                self.assertEqual(types, ['meta', 'user', 'tool', 'meta', 'host', 'assistant'], drv)
             finally:
                 b.close()
 
@@ -1104,14 +1140,14 @@ class T(unittest.TestCase):
                 r = b.run('--driver', drv, '-p', 'ERRONCE do task')
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
                 self.assertIn('retrying in 1s (attempt 1, handoff', r.stderr)
-                self.assertEqual(r.stdout.strip(), 'Hello from ' + drv + '\n[done]')
+                self.assertEqual(r.stdout.strip(), 'Hello from ' + drv)
                 sts = b.starts()
                 self.assertEqual(len(sts), 2, drv)
                 p2 = b.prompts(sts[1]['pid'])[0]
                 self.assertIn('New context window for session', p2)
                 self.assertIn('Previous attempt failed.', p2)
                 types = [x['t'] for x in b.records()]
-                self.assertEqual(types, ['meta', 'user', 'meta', 'assistant'], drv)
+                self.assertEqual(types, ['meta', 'user', 'meta', 'host', 'assistant'], drv)
             finally:
                 b.close()
 
@@ -1149,7 +1185,7 @@ class T(unittest.TestCase):
     def test_lone_surrogate_and_blank_line(self):
         r = self.b.run('-p', 'SURROGATE')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), 'hi\n[done]')
+        self.assertEqual(r.stdout.strip(), 'hi')
         tools = [x for x in self.b.records() if x['t'] == 'tool']
         self.assertEqual(len(tools), 1)
         self.assertEqual(tools[0]['out'], 'cut \ufffd ok')
@@ -1206,7 +1242,7 @@ class T(unittest.TestCase):
         b1, _ = run_pty('claude', 'STEERRACE q1', 'late steer', b'after-steer')
         try:
             asst = [x['text'] for x in b1.records() if x['t'] == 'assistant']
-            self.assertEqual(asst, ['working\nafter-steer\n[done]'])
+            self.assertEqual(asst, ['working\nafter-steer'])
             users = [e['msg'] for e in b1.events(ev='recv') if e['msg'].get('type') == 'user']
             self.assertTrue(all(m.get('uuid', '').startswith('minar-') for m in users))
         finally:
@@ -1216,7 +1252,7 @@ class T(unittest.TestCase):
         b2, _ = run_pty('codex', 'STEERREFUSE q1', 'followup', b'recovered:followup')
         try:
             asst = [x['text'] for x in b2.records() if x['t'] == 'assistant']
-            self.assertEqual(asst, ['first\nrecovered:followup\n[done]'])
+            self.assertEqual(asst, ['first\nrecovered:followup'])
         finally:
             b2.close()
 
@@ -1225,7 +1261,7 @@ class T(unittest.TestCase):
         try:
             self.assertEqual(len(b3.starts()), 1)
             asst = [x['text'] for x in b3.records() if x['t'] == 'assistant']
-            self.assertEqual(asst, ['part1\npart2\n[done]'])
+            self.assertEqual(asst, ['part1\npart2'])
         finally:
             b3.close()
 
@@ -1243,28 +1279,28 @@ class T(unittest.TestCase):
         finally:
             b1.close()
 
-        # 2. [need_human] keeps agent running on unblocked work, then pauses in -p mode for human reply until [done]
+        # 2. need_human returns non-blocking ack mid-turn; when agent ends turn blocked, -p waits for reply until done
         b2 = Box()
         try:
             r = b2.run('-p', 'NEED_HUMAN', stdin='8080\n')
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn('[need_human] shown; continuing unblocked work', r.stderr)
-            self.assertIn('blocked on [need_human]; waiting for reply', r.stderr)
+            self.assertIn('need_human: choose port', r.stderr)
+            self.assertIn('blocked on need_human; waiting for reply', r.stderr)
             self.assertIn('Bound port 8080.', r.stdout)
-            self.assertEqual(len(b2.prompts()), 3)
+            self.assertEqual(len(b2.prompts()), 2)
             self.assertEqual(len(b2.starts()), 1)
             users = [x['text'] for x in b2.records() if x['t'] == 'user']
             self.assertEqual(users, ['NEED_HUMAN', '8080'])
         finally:
             b2.close()
 
-        # 3. [need_human] with closed stdin exits cleanly with rc=3 instead of hanging
+        # 3. need_human with closed stdin exits cleanly with rc=3 instead of hanging
         b2e = Box()
         try:
             r = b2e.run('-p', 'NEED_HUMAN', stdin='')
             self.assertEqual(r.returncode, 3, r.stderr)
             self.assertIn('stopped waiting for human input', r.stderr)
-            self.assertEqual(len(b2e.prompts()), 2)
+            self.assertEqual(len(b2e.prompts()), 1)
         finally:
             b2e.close()
 
@@ -1279,6 +1315,53 @@ class T(unittest.TestCase):
             self.assertNotIn('\x1b[K', r.stderr)
         finally:
             b3.close()
+
+    def test_host_tool_protocol(self):
+        # 1. Bidirectional status query + custom text/JSON calls + agent-requested handoff + validation error
+        b = Box()
+        try:
+            r = b.run(stdin='HOST_EVENTS\nsecond\n/quit\n')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # handoff call forced a fresh process for turn 2 even with ctx=100
+            self.assertEqual(len(b.starts()), 2)
+            evs = [x for x in b.records() if x['t'] == 'host']
+            self.assertEqual([(e['tool'], e.get('arg')) for e in evs[:4]], [
+                ('progress', 'step 1 done'),
+                ('metric', {'loss': 0.25}),
+                ('handoff', None),
+                ('done', 'all checked'),
+            ])
+        finally:
+            b.close()
+
+        # 2. Agent calling need_human and doing unblocked tool work in the SAME turn pauses directly on turn end
+        b2 = Box()
+        try:
+            r = b2.run('-p', 'NH_WITH_WORK', stdin='8080\n')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('blocked on need_human; waiting for reply', r.stderr)
+            self.assertEqual(len(b2.prompts()), 2)
+        finally:
+            b2.close()
+
+        # 3. Calling `minar call` outside a host session fails with rc=2
+        env = dict(os.environ); env.pop('MINAR_SOCK', None)
+        r3 = subprocess.run([MINAR, 'call', 'done', 'x'], capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(r3.returncode, 2)
+        self.assertIn('MINAR_SOCK is not set', r3.stderr)
+
+        # 4. Host socket file is cleaned up after normal exit
+        tmpd = tempfile.mkdtemp(prefix='minar-sock-')
+        try:
+            b4 = Box(TMPDIR=tmpd)
+            try:
+                r4 = b4.run('-p', 'hi')
+                self.assertEqual(r4.returncode, 0, r4.stderr)
+                self.assertEqual(os.listdir(tmpd), [])
+            finally:
+                b4.close()
+        finally:
+            os.rmdir(tmpd)
 
     def test_audit3_regressions(self):
         # 1. P1-1: API error with text must NOT reset backoff (must escalate 1s -> 2s)
@@ -1296,21 +1379,7 @@ class T(unittest.TestCase):
         finally:
             b1.close()
 
-        # 2. P1-3 + Proposal A.1/A.2: same-line [done]/[need_human] recognized; tool-loop hits total cap (10 nudges -> rc=3)
-        b2 = Box()
-        try:
-            r = b2.run('-p', 'SAMELINE_DONE')
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(len(b2.prompts()), 1)
-        finally:
-            b2.close()
-        b3 = Box()
-        try:
-            r = b3.run('-p', 'SAMELINE_NH', stdin='')
-            self.assertEqual(r.returncode, 3, r.stderr)
-            self.assertIn('blocked on [need_human]; waiting for reply', r.stderr)
-        finally:
-            b3.close()
+        # 2. Proposal A.2: tool-calling loop without host events hits total cap (10 nudges -> rc=3)
         b4 = Box(FAKE_TOOL_NOTAG='1')
         try:
             r = b4.run('-p', 'TOOL_NO_TAG')
