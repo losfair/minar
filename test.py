@@ -66,7 +66,9 @@ def claude():
         delta('Hello '); delta('from claude')
         use({'type': 'text', 'text': 'Hello from claude'})
         mu = {'claude-x': {'contextWindow': WIN}, 'claude-small': {'contextWindow': 1000}} if WIN else {}
-        out({'type': 'result', 'subtype': 'success', 'is_error': False, 'usage': {'input_tokens': n * 7}, 'modelUsage': mu})
+        out({'type': 'result', 'subtype': 'success', 'is_error': False,
+             'usage': {'input_tokens': n, 'cache_creation_input_tokens': n * 2, 'cache_read_input_tokens': n * 4, 'output_tokens': 17},
+             'modelUsage': mu})
 
 def codex():
     while True:
@@ -90,7 +92,10 @@ def codex():
                 for x in ('First.', 'Second'): out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': x}}})
             for d in ('Hello ', 'from codex'): out({'method': 'item/agentMessage/delta', 'params': {'delta': d}})
             out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'Hello from codex'}}})
-            out({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {'last': {'inputTokens': n}, 'total': {'inputTokens': n * 5}, 'modelContextWindow': WIN or None}}})
+            out({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
+                'last': {'inputTokens': n},
+                'total': {'inputTokens': n * 5, 'cachedInputTokens': n * 3, 'outputTokens': 23},
+                'modelContextWindow': WIN or None}}})
             done('completed')
 
 def agy():
@@ -123,7 +128,8 @@ def agy():
             for d in ('Hello ', 'from agy'):
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': d}})
             upd({'sessionUpdate': 'usage_update', 'used': n, 'size': WIN})
-            ok({'stopReason': 'end_turn', 'usage': {'totalTokens': n * 9}})
+            ok({'stopReason': 'end_turn', 'usage': {
+                'inputTokens': n, 'cachedReadTokens': n * 6, 'cachedWriteTokens': n * 2, 'outputTokens': 11, 'totalTokens': n * 9 + 11}})
 
 {'claude': claude, 'codex': codex, 'agy': agy}[drv]()
 '''
@@ -583,7 +589,8 @@ class T(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('unknown command: /unknown', r.stderr)
         self.assertIn('unknown command: /handof', r.stderr)
-        self.assertIn('handoff at', r.stdout)
+        self.assertIn('handoff at 75% window (pending)', r.stdout)
+        self.assertIn('tokens input 0 cached 0 output 0', r.stdout)
         # Only 'hello' should reach the agent
         self.assertEqual(len(self.b.prompts()), 1)
         self.assertTrue(self.b.prompts()[0].endswith('---\nhello'))
@@ -650,6 +657,29 @@ class T(unittest.TestCase):
         self.assertTrue(os.path.exists(hist))
         with open(hist) as f:
             self.assertIn('/status', f.read())
+
+    def test_status_token_usage(self):
+        # Test cumulative input/cached/output across turns, /handoff, and /switch across all 3 drivers
+        # claude turn1 (n=100): in=100+200+400=700, cached=400, out=17
+        # claude turn2 (n=200): in+=200+400+800=1400 -> 2100, cached+=800 -> 1200, out+=17 -> 34
+        # /switch codex, turn3 (n=100): codex total in=500, cached=300, out=23 -> 2600 / 1500 / 57
+        # /switch agy, turn4 (n=50): agy in=50+300+100=450, cached=300, out=11 -> 3050 / 1800 / 68
+        r = self.b.run(stdin=(
+            'CTX=100\n/status\n'
+            'CTX=200\n/status\n'
+            '/switch codex\nCTX=100\n/status\n'
+            '/switch agy\nCTX=50\n/status\n'
+            '/quit\n'
+        ))
+        assert_clean(r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tok_lines = [l for l in r.stdout.splitlines() if l.startswith('tokens ')]
+        self.assertEqual(tok_lines, [
+            'tokens input 700 cached 400 output 17',
+            'tokens input 2100 cached 1200 output 34',
+            'tokens input 2600 cached 1500 output 57',
+            'tokens input 3050 cached 1800 output 68',
+        ], tok_lines)
 
 
 if __name__ == '__main__':

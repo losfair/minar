@@ -118,7 +118,7 @@ static const unsigned char minar_src[] = {
 };
 #endif
 static struct { pid_t pid; int in; Rd rd; long id, turn_req; char *thread, *turn; } ch;
-static long long ctx, win;
+static long long ctx, win, base_in, base_cached, base_out, win_in, win_cached, win_out;
 static int need_opening;          /* 1: fresh session, 2: new context window */
 static volatile sig_atomic_t intr;
 static int intr_seen, in_turn, cancelled, streamed, last_nl = 1, ansi, waiting_dot;
@@ -320,6 +320,8 @@ static void close_child(void) {
 done:
     free(ch.thread), free(ch.turn);
     ch.pid = 0, ch.thread = ch.turn = NULL;
+    base_in += win_in, base_cached += win_cached, base_out += win_out;
+    win_in = win_cached = win_out = 0;
     slot_flush();
 }
 
@@ -483,6 +485,11 @@ static int cl_line(json_t *j) {
             if (eq(jps(c, "type"), "tool_result")) cl_tool_result(jps(c, "tool_use_id"), json_object_get(c, "content"));
     } else if (eq(t, "result")) {
         long long w = 0;
+        if ((u = json_object_get(j, "usage"))) {
+            win_in += jint(u, "input_tokens") + jint(u, "cache_creation_input_tokens") + jint(u, "cache_read_input_tokens");
+            win_cached += jint(u, "cache_read_input_tokens");
+            win_out += jint(u, "output_tokens");
+        }
         json_object_foreach(json_object_get(j, "modelUsage"), k, u)
             if (jint(u, "contextWindow") > w) w = jint(u, "contextWindow");
         if (w) win = w;
@@ -550,6 +557,9 @@ static int cx_line(json_t *j) {
         }
     } else if (eq(m, "thread/tokenUsage/updated")) {
         ctx = jint(j, "params.tokenUsage.last.inputTokens");
+        win_in = jint(j, "params.tokenUsage.total.inputTokens");
+        win_cached = jint(j, "params.tokenUsage.total.cachedInputTokens");
+        win_out = jint(j, "params.tokenUsage.total.outputTokens");
         if (jint(j, "params.tokenUsage.modelContextWindow")) win = jint(j, "params.tokenUsage.modelContextWindow");
     } else if (eq(m, "turn/completed")) {
         if (!eq(jps(j, "params.turn.status"), "failed")) return 1;
@@ -587,7 +597,15 @@ static int ag_line(json_t *j) {
     const char *m = json_string_value(json_object_get(j, "method")), *k, *st, *name, *out;
     json_t *id = json_object_get(j, "id"), *u = jp(j, "params.update"), *ro;
     if (id && m) { reverse(j); return 0; }
-    if (id) return json_integer_value(id) != ch.turn_req ? 0 : rpc_error(j) ? 2 : 1;
+    if (id) {
+        if (json_integer_value(id) != ch.turn_req) return 0;
+        if ((u = jp(j, "result.usage"))) {
+            win_in += jint(u, "inputTokens") + jint(u, "cachedReadTokens") + jint(u, "cachedWriteTokens");
+            win_cached += jint(u, "cachedReadTokens");
+            win_out += jint(u, "outputTokens");
+        }
+        return rpc_error(j) ? 2 : 1;
+    }
     if (!eq(m, "session/update")) return 0;
     k = jps(u, "sessionUpdate");
     st = jps(u, "status");
@@ -652,8 +670,14 @@ static int turn(const char *msg) {
 }
 
 static void status(void) {
-    printf("session %s\ntranscript %s\ndriver %s model %s pid %d\nctx %lld handoff at %lld window %lld\n",
-           sess_id, sess_path, drv->name, model ? model : "(default)", (int)ch.pid, ctx, limit(), win);
+    printf("session %s\ntranscript %s\ndriver %s model %s pid %d\n",
+           sess_id, sess_path, drv->name, model ? model : "(default)", (int)ch.pid);
+    if (handoff_at < 1.0 && !win)
+        printf("ctx %lld handoff at %.0f%% window (pending)\n", ctx, handoff_at * 100.0);
+    else
+        printf("ctx %lld handoff at %lld window %lld\n", ctx, limit(), win);
+    printf("tokens input %lld cached %lld output %lld\n",
+           base_in + win_in, base_cached + win_cached, base_out + win_out);
     fflush(stdout);
 }
 

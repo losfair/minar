@@ -39,7 +39,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   and inline ANSI status prompt preserving native terminal scrollback):
   - `/handoff [prompt]` — next message (or the prompt given) opens a new context window
   - `/switch <driver> [model]` — same, on another agent
-  - `/status` — session, transcript, driver, ctx and limits
+  - `/status` — session, transcript, driver, ctx, limits, and cumulative token usage (input/cached/output)
   - `/quit` (or Ctrl-D)
   - Any other `/...` input is rejected instead of forwarded to the agent.
 - Ctrl-C in a turn sends the agent's own cancel and keeps the process;
