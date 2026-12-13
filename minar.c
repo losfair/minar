@@ -984,7 +984,7 @@ static void cx_send(const char *t) {
                                                    "input", "type", "text", "text", t));
 }
 static void cx_steer(const char *t) {
-    if (ch.turn && !ch.steer_req) {
+    if (ch.turn && !ch.steer_req && !ch.steer_q.n) {
         free(ch.steer_txt);
         ch.steer_txt = strdup(t);
         ch.steer_req = rpc_send("turn/steer", json_pack("{s:s,s:s,s:[{s:s,s:s}]}", "threadId", ch.thread,
@@ -1022,10 +1022,11 @@ static int cx_line(json_t *j) {
             ch.steer_req = 0;
             char *txt = ch.steer_txt;
             ch.steer_txt = NULL;
-            if (json_object_get(j, "error") && txt && !intr_seen) cx_prepend(txt);
+            int err = json_object_get(j, "error") != NULL;
+            if (err && txt && !intr_seen) cx_prepend(txt);
             free(txt);
             if (ch.turn_done) return cx_flush(1) ? 0 : 1;
-            cx_flush(0);
+            if (!err) cx_flush(0);
             return 0;
         }
         if (rid != ch.turn_req) { rpc_error(j); return 0; }

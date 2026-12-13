@@ -215,6 +215,30 @@ def codex():
             elif 'CRASH' in t: log(ev='crash'); os._exit(1)
             if 'ERRONCE' in t and starts_count() == 1:
                 out({'method': 'turn/completed', 'params': {'turn': {'id': turn, 'status': 'failed', 'error': {'message': 'rate_limit'}}}}); continue
+            if 'STEER_HOTLOOP' in t:
+                import select, time
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'active'}})
+                log(ev='waiting'); s = inp()
+                assert s.get('method') == 'turn/steer', s
+                out({'id': s['id'], 'error': {'code': -32601, 'message': 'unsupported'}})
+                # Keep turn active for 0.4s; reject any extra turn/steer if minar loops
+                end = time.time() + 0.4
+                while time.time() < end:
+                    if select.select([sys.stdin], [], [], 0.05)[0]:
+                        extra = inp()
+                        if extra.get('method') == 'turn/steer':
+                            out({'id': extra['id'], 'error': {'code': -32601, 'message': 'unsupported'}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'active'}}})
+                done('completed')
+                m2 = inp()
+                assert m2.get('method') == 'turn/start', m2
+                t2 = 'tu-%d' % m2['id']
+                out({'id': m2['id'], 'result': {'turn': {'id': t2}}})
+                stxt = m2['params']['input'][0]['text']
+                emit('done', 'hotloop-ok')
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'fallback:' + stxt}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'fallback:' + stxt}}})
+                out({'method': 'turn/completed', 'params': {'turn': {'id': t2, 'status': 'completed'}}}); continue
             if 'STEERQUEUE' in t:
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'first'}})
                 log(ev='waiting'); s = inp()
@@ -1449,6 +1473,46 @@ class T(unittest.TestCase):
             os.close(master)
             if proc.poll() is None: proc.kill(); proc.wait()
             b7.close()
+        out = buf.decode('utf-8', 'replace')
+        assert_clean(out)
+        self.assertEqual(proc.returncode, 0, out)
+
+        # 7. Re-audit P1-new: refused codex turn/steer during active turn must NOT hot-loop (1 steer total, fallback to turn/start)
+        b9 = Box()
+        master, slave = pty.openpty()
+        env = dict(b9.env, TERM='xterm-256color', LANG='C.UTF-8')
+        proc = subprocess.Popen([MINAR, '--driver', 'codex'], stdin=slave, stdout=slave, stderr=slave, env=env, cwd=b9.cwd, close_fds=True)
+        os.close(slave)
+        buf = bytearray()
+        def drain9(needle=None, timeout=5.0):
+            end = time.time() + timeout
+            while time.time() < end:
+                r, _, _ = select.select([master], [], [], 0.05)
+                if r:
+                    try:
+                        c = os.read(master, 4096)
+                        if not c: break
+                        buf.extend(c)
+                    except OSError:
+                        break
+                if needle and needle in buf: return True
+            return needle is None or needle in buf
+        try:
+            self.assertTrue(drain9(b'[codex]'))
+            os.write(master, b'STEER_HOTLOOP task\r')
+            b9.wait_ev(ev='waiting')
+            os.write(master, b'please-steer\r')
+            self.assertTrue(drain9(b'fallback:please-steer'), buf.decode('utf-8', 'replace'))
+            time.sleep(0.15)
+            os.write(master, b'/quit\r')
+            drain9(timeout=3.0)
+            proc.wait(timeout=10)
+            steers = [e for e in b9.events(ev='recv') if e['msg'].get('method') == 'turn/steer']
+            self.assertEqual(len(steers), 1, f'expected 1 turn/steer, got {len(steers)}')
+        finally:
+            os.close(master)
+            if proc.poll() is None: proc.kill(); proc.wait()
+            b9.close()
         out = buf.decode('utf-8', 'replace')
         assert_clean(out)
         self.assertEqual(proc.returncode, 0, out)

@@ -49,7 +49,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   - `minar call <tool> [arg...]` — call any custom host tool/event (JSON `{...}`/`[...]` args are parsed automatically, plain text kept as string).
   - If a turn ends without `done` or `need_human`, minar nudges the agent to keep
     working (capped at 2 consecutive no-tool nudges and 10 nudges total).
-- `-p` exit codes: `0` = `done`, `1` = driver error / missing binary, `2` = bad args,
+- `-p` exit codes: `0` = `done`, `1` = failed to exec driver binary, `2` = bad args,
   `3` = stopped without `done` (unanswered `need_human` EOF or nudge cap reached),
   `130` = interrupted by Ctrl-C.
 - Automatic recovery: when the agent crashes or stops with a turn error
