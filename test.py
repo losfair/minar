@@ -518,11 +518,6 @@ def assert_clean(stderr):
         assert bad not in stderr, stderr
 
 
-def memory_of(prompt):
-    a = prompt.index('">\n') + 3
-    return prompt[a:prompt.index('</memory>')]
-
-
 class T(unittest.TestCase):
     def setUp(self): self.b = Box()
     def tearDown(self): self.b.close()
@@ -767,56 +762,20 @@ class T(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn('failed to start codex', p.stderr)
 
-    # --- digest.md and projects/ ---
-
-    def first_prompt(self, digest=None):
-        if digest is not None:
-            with open(os.path.join(self.b.home, '.minar', 'digest.md'), 'wb') as f: f.write(digest)
-        os.makedirs(os.path.join(self.b.home, '.minar'), exist_ok=True)
-        self.b.run('-p', 'go')
-        return self.b.prompts()[-1]
-
-    def test_digest_small(self):
-        os.makedirs(self.b.minar)
-        pr = self.first_prompt(b'# rules\nbe brief\n')
-        self.assertIn('<memory path="%s/digest.md">\n# rules\nbe brief\n</memory>\n---\ngo' % self.b.minar, pr)
-        self.assertNotIn('condense', pr)
-
-    def test_digest_empty_absent(self):
-        pr = self.first_prompt()
-        self.assertNotIn('<memory', pr)
-        self.assertNotIn('Projects (', pr)
-
-    def test_digest_9k(self):
-        os.makedirs(self.b.minar)
-        body = (b'x' * 99 + b'\n') * 90
-        pr = self.first_prompt(body)
-        self.assertEqual(memory_of(pr), body.decode())
-        self.assertIn('digest.md: 9000 B; condense <=8 KB', pr)
-
-    def test_digest_20k_utf8(self):
-        os.makedirs(self.b.minar)
-        body = '中文' * 3500          # 21000 bytes, no newline: cut on a UTF-8 boundary
-        pr = self.first_prompt(body.encode())
-        m = memory_of(pr).rstrip('\n')
-        self.assertTrue(body.startswith(m))
-        self.assertLessEqual(len(m.encode()), 16384)
-        self.assertGreater(len(m.encode()), 16384 - 4)
-        self.assertIn(': 21000 B, truncated at 16 KB', pr)
-
-    def test_digest_20k_lines(self):
-        os.makedirs(self.b.minar)
-        body = ''.join('line %04d %s\n' % (i, 'é' * 40) for i in range(250))
-        pr = self.first_prompt(body.encode())
-        m = memory_of(pr)
-        self.assertTrue(body.startswith(m) and m.endswith('\n'))
-        self.assertLessEqual(len(m.encode()), 16384)
+    # --- memory and skills pointers ---
 
     def test_memory_and_skills_prompt(self):
-        # Bitter Lesson: opening points at projects/skills directories without scanning or reading them
-        pr = self.first_prompt()
+        # Bitter Lesson: opening points at digest/projects/skills without reading or injecting them
+        os.makedirs(self.b.minar, exist_ok=True)
+        with open(os.path.join(self.b.minar, 'digest.md'), 'w') as f:
+            f.write('# secret digest content that must NOT be auto-injected\n')
+        self.b.run('-p', 'go')
+        pr = self.b.prompts()[-1]
+        self.assertIn('~/.minar/digest.md', pr)
         self.assertIn('~/.minar/projects/<name>.md', pr)
         self.assertIn('./.agents/skills/*/SKILL.md (overrides ~/.minar/skills/*/SKILL.md)', pr)
+        self.assertNotIn('<memory', pr)
+        self.assertNotIn('secret digest content', pr)
 
     # --- two-stage Ctrl-C ---
 
@@ -899,7 +858,7 @@ class T(unittest.TestCase):
             self.assertLess(len(r.stdout), len(raw))
             self.assertNotIn('/* minar:', r.stdout)
             self.assertIn('handoff_at', r.stdout)
-            self.assertIn('digest_path', r.stdout)
+            self.assertIn('sess_path', r.stdout)
         finally:
             shutil.rmtree(td, ignore_errors=True)
         # Also verify opening header tells the agent about --source
@@ -1144,9 +1103,6 @@ class T(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, out)
 
     def test_invalid_utf8_no_hang(self):
-        os.makedirs(self.b.minar, exist_ok=True)
-        with open(os.path.join(self.b.minar, 'digest.md'), 'wb') as f:
-            f.write(b'r\xe9sum\xe9 rule\n')
         p = subprocess.run([MINAR, '-p', b'caf\xe9'], capture_output=True, env=self.b.env, cwd=self.b.cwd, timeout=15)
         err = p.stderr.decode('utf-8', 'replace')
         assert_clean(err)

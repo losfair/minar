@@ -32,8 +32,6 @@
 #define OUT_MAX 32768      /* tool.out kept as head 16 KB + tail 16 KB */
 #define HOST_MAX 262144    /* max bytes for one host event frame */
 #define SLOTS 32           /* claude: pending parallel tool_use */
-#define DIGEST_SOFT 8192
-#define DIGEST_HARD 16384
 #define WIN_FALLBACK 200000
 #ifndef MINAR_VERSION
 #define MINAR_VERSION "dev"
@@ -195,7 +193,7 @@ static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
 static int last_exit, turn_tools, turn_posted, host_fd = -1, lock_fd = -1, turn_ev, want_handoff;
 static int title_manual, title_changes, title_turn, user_turns;
-static char *sess_id, *sess_path, *sess_title, *digest_path, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
+static char *sess_id, *sess_path, *sess_title, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
 static json_t *oa_msgs;
 #ifdef MINAR_HAS_SOURCE
 static const unsigned char minar_src[] = {
@@ -337,60 +335,30 @@ static char *tool_in(json_t *in) {
     return in ? json_dumps(in, JSON_COMPACT) : strdup("");
 }
 
-static char *slurp(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    Buf b = {0};
-    char tmp[8192];
-    if (!f) return NULL;
-    for (size_t k; (k = fread(tmp, 1, sizeof tmp, f)) > 0;) buf_add(&b, tmp, k);
-    fclose(f);
-    *len = b.n;
-    return b.p;
-}
-
 /* Context-window header: system message on openai (msg==NULL), prepended on others. */
 static char *opening(const char *msg) {
-    Buf mem = {0}, o = {0};
-    size_t len = 0;
-    char *dg = slurp(digest_path, &len);
-    if (dg && len) {
-        size_t n = len, k;
-        if (n > DIGEST_HARD) {   /* cut at a newline, else at a UTF-8 boundary */
-            for (n = DIGEST_HARD, k = n; k && dg[k - 1] != '\n'; k--) ;
-            if (k > n / 2) n = k;
-            else while (n && ((unsigned char)dg[n] & 0xC0) == 0x80) n--;
-        }
-        buf_fmt(&mem, "<memory path=\"%s\">\n%.*s%s</memory>\n", digest_path, (int)n, dg,
-                n && dg[n - 1] == '\n' ? "" : "\n");
-        if (len > DIGEST_SOFT)
-            buf_fmt(&mem, "(%s: %zu B%s; condense <=8 KB)\n", digest_path, len,
-                    n < len ? ", truncated at 16 KB" : "");
-    }
-    free(dg);
-
-    Buf src_hint = {0}, t_hint = {0};
+    Buf o = {0}, src_hint = {0}, t_hint = {0};
 #ifdef MINAR_HAS_SOURCE
     buf_fmt(&src_hint, " Source: `%s --source`.", self_bin);
 #endif
     if (sess_title) buf_fmt(&t_hint, " (\"%s\")", sess_title);
     buf_fmt(&o, "[minar] %s %s%s. Cwd: %s. Transcript: %s (JSONL: meta|user|tool|assistant|host|title; sessions in ~/.minar/sessions/).%s\n"
-            "Tools: %s. Memory: %s (<=8 KB, injected below if non-empty), ~/.minar/projects/<name>.md (<=24 KB); "
+            "Tools: %s. Memory: ~/.minar/digest.md (<=8 KB), ~/.minar/projects/<name>.md (<=24 KB); "
             "Skills: ./.agents/skills/*/SKILL.md (overrides ~/.minar/skills/*/SKILL.md) — read via Bash only when relevant; update in place, no progress logs. %s\n"
             "Host calls (via Bash; `%s call <tool>`, body via stdin e.g. `<<'EOF'`): ordinary text is internal only and NOT delivered to the user. "
             "Use `post` to message the user. "
             "End every turn with `done` (stdin: verified work, or greeting/answer with nothing left) "
             "or `need_human` (stdin: question; only when truly blocked on a decision, asked via `post` first; never for greetings/open chat, never invent unasked work). "
-            "Other tools: `title` (once topic is clear, <=30 chars, user's language), `handoff`, `status`.%s%s",
+            "Other tools: `title` (once topic is clear, <=30 chars, user's language), `handoff`, `status`.",
             need_opening == 1 ? "Session" : "New context window for session", sess_id,
             t_hint.p ? t_hint.p : "", ccwd, sess_path,
-            src_hint.p ? src_hint.p : "", drv == OPENAI ? "Bash" : "Bash, WebSearch", digest_path,
+            src_hint.p ? src_hint.p : "", drv == OPENAI ? "Bash" : "Bash, WebSearch",
             need_opening == 1
                 ? "Search transcripts via Bash (tail/rg) if needed."
                 : "Read needed context from the transcript tail (and earlier decisions) via Bash before acting.",
-            self_bin,
-            mem.p ? "\n" : "", mem.p ? mem.p : "");
-    if (msg) buf_fmt(&o, "%s---\n%s", o.n && o.p[o.n - 1] == '\n' ? "" : "\n", msg);
-    free(src_hint.p), free(t_hint.p), free(mem.p);
+            self_bin);
+    if (msg) buf_fmt(&o, "\n---\n%s", msg);
+    free(src_hint.p), free(t_hint.p);
     char *clean = utf8_clean(o.p);
     free(o.p);
     return clean;
@@ -1932,7 +1900,6 @@ int main(int argc, char **argv) {
     ccwd = utf8_clean(cwd);
 
     char *root = cat(home, "/.minar"), *sdir = cat(root, "/sessions/"), id[64];
-    digest_path = cat(root, "/digest.md");
     hist_path = cat(root, "/history");
     mkdir(root, 0755), mkdir(sdir, 0755);
     if (resume) sess_id = strdup(resume), need_opening = 2;
