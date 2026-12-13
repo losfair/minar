@@ -247,9 +247,8 @@ static void ui_mode(int m) {
         fflush(stderr);
     }
     ui_st = m, ui_nl = 1;
-    if (m == UI_WAIT && ansi) { fputs(MB_CUR_MAX > 1 ? "\033[2m…\033[0m" : "\033[2m...\033[0m", stderr); fflush(stderr); }
-    else if (m == UI_THINK && ansi) { fputs("\033[2;3m", stderr); fflush(stderr); }
-    else if (m == UI_TEXT && ansi) { fputs("\033[2m", stderr); fflush(stderr); }
+    if (m == UI_WAIT && ansi) { fputs(MB_CUR_MAX > 1 ? "\033[90m…\033[0m" : "\033[90m...\033[0m", stderr); fflush(stderr); }
+    else if ((m == UI_THINK || m == UI_TEXT) && ansi) { fputs("\033[90;3m", stderr); fflush(stderr); }
 }
 static void break_text(void) {
     if (text.n && text.p[text.n - 1] != '\n') buf_add(&text, "\n", 1);
@@ -257,7 +256,7 @@ static void break_text(void) {
 static void note(const char *fmt, ...) {
     va_list ap;
     ui_mode(UI_IDLE);
-    if (ansi) fputs("\033[2m", stderr);
+    if (ansi) fputs("\033[90m", stderr);
     fputs("[minar] ", stderr);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -310,7 +309,7 @@ static void show_tool(const char *name, const char *in) {
     size_t n = strcspn(ci, "\n");
     if (n > 120) { n = 120; while (n && ((unsigned char)ci[n] & 0xC0) == 0x80) n--; }
     const char *dot = MB_CUR_MAX > 1 ? "·" : "*";
-    if (ansi) fprintf(stderr, "\033[2;36m%s\033[0m \033[1;36m%s\033[0m \033[2m%.*s\033[0m\n", dot, name, (int)n, ci);
+    if (ansi) fprintf(stderr, "\033[36m%s\033[0m \033[1;36m%s\033[0m \033[90m%.*s\033[0m\n", dot, name, (int)n, ci);
     else fprintf(stderr, "%s %s: %.*s\n", dot, name, (int)n, ci);
     fflush(stderr);
     free(ci);
@@ -345,10 +344,10 @@ static char *opening(const char *msg) {
     buf_fmt(&o, "[minar] %s %s%s. Cwd: %s. Transcript: %s (JSONL: meta|user|tool|assistant|host|title; sessions in ~/.minar/sessions/).%s\n"
             "Tools: %s. Memory: ~/.minar/digest.md (<=8 KB), ~/.minar/projects/<name>.md (<=24 KB); "
             "Skills: ./.agents/skills/*/SKILL.md (overrides ~/.minar/skills/*/SKILL.md) — read via Bash only when relevant; update in place, no progress logs. %s\n"
-            "Host calls (via Bash; `%s call <tool>`, body via stdin e.g. `<<'EOF'`): ordinary text is internal only and NOT delivered to the user. "
-            "Use `post` to message the user. "
-            "End every turn with `done` (stdin: verified work, or greeting/answer with nothing left) "
-            "or `need_human` (stdin: question; only when truly blocked on a decision, asked via `post` first; never for greetings/open chat, never invent unasked work). "
+            "Host calls (via Bash; `%s call <tool>`, body via stdin e.g. `<<'EOF'`): "
+            "only `post` reaches the user; your ordinary output reaches nobody (never repeat posted content there). "
+            "End every turn with `done` (stdin: what was finished & evidence — commit, test, or the answer given) "
+            "or `need_human` (stdin: what the user must give/decide, asked via `post` first; never for greetings or open-ended chat, never invent unasked work). "
             "Other tools: `title` (once topic is clear, <=30 chars, user's language), `handoff`, `status`.",
             need_opening == 1 ? "Session" : "New context window for session", sess_id,
             t_hint.p ? t_hint.p : "", ccwd, sess_path,
@@ -678,9 +677,11 @@ static json_t *host_dispatch(json_t *req) {
         if (!tx || !*tx) return json_pack("{s:b,s:s}", "ok", 0, "error", "post requires a message");
         char *msg = utf8_clean(tx);
         ui_mode(UI_IDLE);
+        if (ansi) { fputc('\n', stderr); fflush(stderr); }
         fputs(msg, stdout);
         if (msg[strlen(msg) - 1] != '\n') putchar('\n');
         fflush(stdout);
+        if (ansi) { fputc('\n', stderr); fflush(stderr); }
         logj(json_pack("{s:s,s:I,s:s,s:s}", "t", "host", "ts", now(), "tool", "post", "arg", msg));
         free(msg);
         turn_posted = 1;
@@ -1555,8 +1556,8 @@ static int turn(const char *msg) {
             if (++nudges > 2 || ++total_nudges > 10) { rc = 3; break; }
             Buf nb = {0};
             buf_fmt(&nb, "[minar] No turn-end host call received.%s Finish via `%s call done` "
-                         "(stdin: verified work, or reply with nothing left) or `%s call need_human` (stdin: question, truly blocked).",
-                    turn_posted ? "" : " Ordinary text is not delivered — reply via `minar call post` (stdin) first.",
+                         "(stdin: what was finished & evidence, or the answer given) or `%s call need_human` (stdin: what the user must decide).",
+                    turn_posted ? "" : " Only `minar call post` reaches the user; your ordinary output reaches nobody.",
                     self_bin, self_bin);
             next = nudge_body(nb.p, cmsg);
             free(nb.p);
@@ -1634,7 +1635,7 @@ static void make_prompt(char *b, size_t sz) {
         fmt_tok(w, sizeof w, win ? win : WIN_FALLBACK);
         snprintf(st, sizeof st, " %s/%s", c, w);
     }
-    snprintf(b, sz, "%c\033[2m%c[%s%s]%c\033[0m%c %c\033[1;36m%c%s%c\033[0m%c ",
+    snprintf(b, sz, "%c\033[90m%c[%s%s]%c\033[0m%c %c\033[1;36m%c%s%c\033[0m%c ",
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, drv->name, st,
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE,
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, MB_CUR_MAX > 1 ? "❯" : ">",
