@@ -196,12 +196,13 @@ static struct {
 static long long ctx, win, base_in, base_cached, base_out, win_in, win_cached, win_out;
 static int need_opening;          /* 1: fresh session, 2: new context window */
 static volatile sig_atomic_t intr;
-static int intr_seen, in_turn, cancelled, streamed, steered, ansi, can_steer, steer_eof;
+static int intr_seen, in_turn, cancelled, streamed, steered, steered_now, ansi, can_steer, steer_eof, one_shot;
 static int ui_st = UI_IDLE, ui_nl = 1;
 static Buf text;
 static Rd steer_rd = {.fd = 0};
 static struct { char *id, *name, *in; } slot[SLOTS];
 static void status(void);
+static void make_prompt(char *b, size_t sz);
 
 static int eq(const char *a, const char *b) { return a && !strcmp(a, b); }
 static json_t *jp(json_t *j, const char *path) {
@@ -625,7 +626,7 @@ static void handle_steer(char *l) {
     add_history(cl);
     logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cl));
     note("steered: %s", cl);
-    steered = 1;
+    steered = steered_now = 1;
     drv->steer(cs);
     free(cl), free(cs), free(expanded);
 }
@@ -1019,15 +1020,42 @@ static int end_state(const char *s, size_t n) {
     return 0;
 }
 
+static char *read_human_reply(void) {
+    char pbuf[160];
+    note("blocked on [need_human]; waiting for your reply (Ctrl-D or Ctrl-C to stop)");
+    for (;;) {
+        intr = intr_seen = 0;
+        if (isatty(0)) {
+            make_prompt(pbuf, sizeof pbuf);
+            char *l = readline(pbuf);
+            if (!l) { fputc('\n', stderr); return NULL; }
+            char *p = l;
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p) { free(l); continue; }
+            add_history(p);
+            char *res = strdup(p);
+            free(l);
+            return res;
+        }
+        char *l;
+        int rr = rd_line(&steer_rd, &l);
+        if (rr <= 0) return NULL;
+        while (*l == ' ' || *l == '\t') l++;
+        size_t n = strlen(l);
+        while (n && (l[n - 1] == '\r' || l[n - 1] == ' ' || l[n - 1] == '\t')) l[--n] = 0;
+        if (*l) return strdup(l);
+    }
+}
+
 static int turn(const char *msg) {
     char *cmsg = utf8_clean(msg);
-    int r = 2, logged_user = 0, backoff = 0, nudges = 0, phase = 0;
-    steered = 0;
+    int r = 2, logged_user = 0, backoff = 0, nudges = 0, nh_nudged = 0, phase = 0;
+    steered = steered_now = 0;
     for (int attempt = 0;; attempt++) {
         json_t *j;
         r = 0;
         if (attempt == 0) intr = 0;
-        intr_seen = last_exit = steer_eof = turn_tools = 0;
+        intr_seen = last_exit = steer_eof = turn_tools = steered_now = 0;
         if (!ch.pid) {
             ctx = win = 0;
             if (drv->start()) {
@@ -1039,7 +1067,11 @@ static int turn(const char *msg) {
             logj(json_pack("{s:s,s:I,s:s,s:s?,s:s}", "t", "meta", "ts", now(), "driver", drv->name, "model", model, "cwd", ccwd));
         }
         char *body;
-        if (phase == 2) {
+        if (phase == 3) {
+            body = strdup("[minar] Your [need_human] question has been shown to the user (they can reply anytime via "
+                          "mid-turn steering). Keep working on everything not blocked by that question now. End with "
+                          "`[done]` once everything is finished, or repeat `[need_human]` only when no unblocked work remains.");
+        } else if (phase == 2) {
             body = strdup("[minar] Your turn ended without a terminal state. If anything requested is still unfinished, "
                           "keep working now instead of waiting for a reply. Only end with a final line starting with "
                           "`[done]` (everything finished, with evidence) or `[need_human]` (a real unresolved "
@@ -1075,7 +1107,24 @@ static int turn(const char *msg) {
                 note("ctx %lld >= %lld: next message opens a new context window", ctx, limit());
                 close_child();
             }
-            if (cancelled || end_state(text.p, text.n)) break;
+            if (cancelled) break;
+            int st = end_state(text.p, text.n);
+            if (st == 1) break;          /* [done] */
+            if (st == 2) {               /* [need_human]: do unblocked work first; wait only when truly blocked */
+                if (!nh_nudged || steered_now) {
+                    nh_nudged = 1, nudges = 0, backoff = 0, phase = 3;
+                    note("[need_human] shown; continuing unblocked work (type anytime to reply)");
+                    continue;
+                }
+                if (!one_shot) break;    /* REPL prompt itself waits for the human */
+                char *reply = read_human_reply();
+                if (!reply) { note("stopped waiting for human input"); break; }
+                free(cmsg);
+                cmsg = utf8_clean(reply);
+                free(reply);
+                logged_user = nh_nudged = nudges = backoff = steered = phase = 0;
+                continue;
+            }
             if (turn_tools > 0) nudges = 0;
             if (++nudges > 2) break;
             backoff = 0;
@@ -1276,15 +1325,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     note("session %s (%s)", sess_id, drv->name);
 
-    if (prompt) {
-        char *m = prompt[0] == '/' ? expand_skill(prompt) : NULL;
-        int r = turn(m ? m : prompt);
-        free(m);
-        close_child();
-        return r;
-    }
     if (isatty(0)) {
-        char pbuf[160];
         can_steer = 1;
         rl_readline_name = "minar";
         rl_outstream = stderr;
@@ -1292,6 +1333,18 @@ int main(int argc, char **argv) {
         using_history();
         stifle_history(2000);
         read_history(hist_path);
+    }
+    if (prompt) {
+        one_shot = 1;
+        char *m = prompt[0] == '/' ? expand_skill(prompt) : NULL;
+        int r = turn(m ? m : prompt);
+        free(m);
+        if (isatty(0)) write_history(hist_path);
+        close_child();
+        return r;
+    }
+    if (isatty(0)) {
+        char pbuf[160];
         for (;;) {
             intr = intr_seen = 0;
             make_prompt(pbuf, sizeof pbuf);

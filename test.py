@@ -78,6 +78,14 @@ def claude():
         if 'NEED_HUMAN' in t:
             msg = 'Which port should I bind?\n[need_human] choose port'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
+        if 'Your [need_human] question has been shown' in t:
+            use({'type': 'tool_use', 'id': 'tnh1', 'name': 'Bash', 'input': {'command': 'prep unblocked'}})
+            res('tnh1', 'prepped')
+            msg = 'Prepped everything else; still need port.\n[need_human] choose port'
+            delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
+        if t.strip() == '8080':
+            msg = 'Bound port 8080.\n[done]'
+            delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if 'STUBBORN' in t or 'ended without a terminal state' in t:
             msg = 'just chatting without state'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
@@ -1251,18 +1259,32 @@ class T(unittest.TestCase):
         finally:
             b1.close()
 
-        # 2. [need_human] stops immediately without nudging
+        # 2. [need_human] keeps agent running on unblocked work, then pauses in -p mode for human reply until [done]
         b2 = Box()
         try:
-            r = b2.run('-p', 'NEED_HUMAN')
+            r = b2.run('-p', 'NEED_HUMAN', stdin='8080\n')
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn('[need_human]', r.stdout)
-            self.assertEqual(len(b2.prompts()), 1)
-            self.assertNotIn('nudging', r.stderr)
+            self.assertIn('[need_human] shown; continuing unblocked work', r.stderr)
+            self.assertIn('blocked on [need_human]; waiting for your reply', r.stderr)
+            self.assertIn('Bound port 8080.', r.stdout)
+            self.assertEqual(len(b2.prompts()), 3)
+            self.assertEqual(len(b2.starts()), 1)
+            users = [x['text'] for x in b2.records() if x['t'] == 'user']
+            self.assertEqual(users, ['NEED_HUMAN', '8080'])
         finally:
             b2.close()
 
-        # 3. Stubborn agent with zero tools stops after 2 consecutive nudges (3 total sends)
+        # 3. [need_human] with closed stdin exits cleanly on EOF instead of hanging
+        b2e = Box()
+        try:
+            r = b2e.run('-p', 'NEED_HUMAN', stdin='')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('stopped waiting for human input', r.stderr)
+            self.assertEqual(len(b2e.prompts()), 2)
+        finally:
+            b2e.close()
+
+        # 4. Stubborn agent with zero tools stops after 2 consecutive nudges (3 total sends)
         b3 = Box()
         try:
             r = b3.run('-p', 'STUBBORN')
