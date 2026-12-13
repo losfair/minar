@@ -19,7 +19,9 @@ def log(**k):
     with open(LOG, 'a') as f: f.write(json.dumps(k) + '\n')
 
 def term(*_):
-    log(ev='sigterm'); os._exit(143)
+    log(ev='sigterm')
+    if os.environ.get('FAKE_IGNTERM'): return
+    os._exit(143)
 signal.signal(signal.SIGTERM, term)
 log(ev='start', argv=sys.argv[1:], env={k: os.environ.get(k) for k in
     ('DISABLE_AUTO_COMPACT', 'AGY_CLI_AUTO_COMPACT_OVERRIDE', 'MY_VAR')})
@@ -29,7 +31,12 @@ def out(o):
 
 def inp():
     l = sys.stdin.readline()
-    if not l: log(ev='eof'); sys.exit(0)
+    if not l:
+        log(ev='eof')
+        if os.environ.get('FAKE_IGNTERM'):
+            import time
+            while True: time.sleep(10)
+        sys.exit(0)
     m = json.loads(l); log(ev='recv', msg=m); return m
 
 def hang():
@@ -67,6 +74,9 @@ def claude():
             use({'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {'command': 'echo one'}},
                 {'type': 'tool_use', 'id': 't2', 'name': 'WebSearch', 'input': {'query': 'q two'}})
             res('t2', 'two-out'); res('t1', [{'type': 'text', 'text': 'one-out'}])
+        if 'NULOUT' in t:
+            use({'type': 'tool_use', 'id': 'tn1', 'name': 'Bash', 'input': {'command': 'head -c 8 /bin/ls'}})
+            res('tn1', 'ELF\x00tail')
         if 'BIG' in t:
             use({'type': 'tool_use', 'id': 't3', 'name': 'Bash', 'input': {'command': 'big'}})
             res('t3', 'A' * 20000 + 'B' * 20000)
@@ -877,6 +887,109 @@ class T(unittest.TestCase):
                 self.assertEqual(asst, ['working... -> pivot now'], drv)
             finally:
                 b.close()
+
+    def test_pty_c_locale_no_crash(self):
+        import pty, select
+        master, slave = pty.openpty()
+        env = self.b.env.copy()
+        env['LC_ALL'] = 'C'
+        env['TERM'] = 'xterm'
+        proc = subprocess.Popen([MINAR], stdin=slave, stdout=slave, stderr=slave, env=env, cwd=self.b.cwd, close_fds=True)
+        os.close(slave)
+        buf = bytearray()
+        def drain(wait_for=None, timeout=5.0):
+            end = time.time() + timeout
+            while time.time() < end:
+                r, _, _ = select.select([master], [], [], 0.05)
+                if r:
+                    try:
+                        c = os.read(master, 4096)
+                        if not c: break
+                        buf.extend(c)
+                    except OSError:
+                        break
+                if wait_for and wait_for in buf: return True
+            return wait_for is None or wait_for in buf
+        try:
+            self.assertTrue(drain(b'>'), buf.decode('latin1'))
+            os.write(master, b'/quit\r')
+            drain(timeout=2.0)
+            proc.wait(timeout=10)
+        finally:
+            os.close(master)
+            if proc.poll() is None: proc.kill(); proc.wait()
+        out = buf.decode('latin1')
+        assert_clean(out)
+        self.assertEqual(proc.returncode, 0, out)
+
+    def test_invalid_utf8_no_hang(self):
+        os.makedirs(self.b.minar, exist_ok=True)
+        with open(os.path.join(self.b.minar, 'digest.md'), 'wb') as f:
+            f.write(b'r\xe9sum\xe9 rule\n')
+        p = subprocess.run([MINAR, '-p', b'caf\xe9'], capture_output=True, env=self.b.env, cwd=self.b.cwd, timeout=15)
+        err = p.stderr.decode('utf-8', 'replace')
+        assert_clean(err)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn(b'Hello from claude', p.stdout)
+        recs = self.b.records()
+        users = [x['text'] for x in recs if x['t'] == 'user']
+        self.assertEqual(users, ['caf\ufffd'])
+
+    def test_nul_in_json_frame(self):
+        r = self.b.run('-p', 'NULOUT')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tools = [x for x in self.b.records() if x['t'] == 'tool']
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0]['out'], 'ELF')
+
+    def test_close_child_sigkill_fallback(self):
+        b = Box(FAKE_IGNTERM='1')
+        try:
+            r = b.run('-p', 'hi')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('Hello from claude', r.stdout)
+        finally:
+            b.close()
+
+    def test_ctrl_d_after_cancel_exits_once(self):
+        import pty, select
+        master, slave = pty.openpty()
+        env = self.b.env.copy()
+        env['TERM'] = 'xterm-256color'
+        env['LANG'] = 'C.UTF-8'
+        proc = subprocess.Popen([MINAR], stdin=slave, stdout=slave, stderr=slave, env=env, cwd=self.b.cwd, close_fds=True)
+        os.close(slave)
+        buf = bytearray()
+        def drain(wait_for=None, timeout=5.0):
+            end = time.time() + timeout
+            while time.time() < end:
+                r, _, _ = select.select([master], [], [], 0.05)
+                if r:
+                    try:
+                        c = os.read(master, 4096)
+                        if not c: break
+                        buf.extend(c)
+                    except OSError:
+                        break
+                if wait_for and wait_for in buf: return True
+            return wait_for is None or wait_for in buf
+        try:
+            self.assertTrue(drain(b'[claude]'), buf.decode('utf-8', 'replace'))
+            os.write(master, b'SLOW\r')
+            self.b.wait_ev(ev='waiting')
+            proc.send_signal(signal.SIGINT)
+            self.assertTrue(drain(b'interrupting'), buf.decode('utf-8', 'replace'))
+            time.sleep(0.3)
+            # Single Ctrl-D must exit immediately (not swallowed by residual intr)
+            os.write(master, b'\x04')
+            drain(timeout=3.0)
+            proc.wait(timeout=10)
+        finally:
+            os.close(master)
+            if proc.poll() is None: proc.kill(); proc.wait()
+        out = buf.decode('utf-8', 'replace')
+        assert_clean(out)
+        self.assertEqual(proc.returncode, 0, out)
 
 
 if __name__ == '__main__':
