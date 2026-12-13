@@ -69,6 +69,14 @@ def claude():
         if 'MULTI' in t:
             use({'type': 'text', 'text': 'First.'}, {'type': 'tool_use', 'id': 't4', 'name': 'Bash', 'input': {'command': 'x'}})
             res('t4', 'x-out'); use({'type': 'text', 'text': 'Second'})
+        if 'STEERRACE' in t:
+            delta('working'); log(ev='waiting'); s = inp()
+            out({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'working'}]}})
+            out({'type': 'result', 'subtype': 'success', 'is_error': False, 'queued_turn_count': 0,
+                 'user_message_uuids': [m.get('uuid')], 'usage': {'input_tokens': 5, 'output_tokens': 2}, 'modelUsage': {}})
+            delta('after-steer'); use({'type': 'text', 'text': 'after-steer'})
+            out({'type': 'result', 'subtype': 'success', 'is_error': False, 'queued_turn_count': 0,
+                 'user_message_uuids': [s.get('uuid')], 'usage': {'input_tokens': 5, 'output_tokens': 2}, 'modelUsage': {}}); continue
         if 'STEER' in t:
             delta('working...'); log(ev='waiting'); s = inp()
             stxt = s['message']['content'][0]['text']
@@ -84,6 +92,13 @@ def claude():
             use({'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {'command': 'echo one'}},
                 {'type': 'tool_use', 'id': 't2', 'name': 'WebSearch', 'input': {'query': 'q two'}})
             res('t2', 'two-out'); res('t1', [{'type': 'text', 'text': 'one-out'}])
+        if 'SURROGATE' in t:
+            use({'type': 'tool_use', 'id': 'ts1', 'name': 'Bash', 'input': {'command': 'echo emoji'}})
+            sys.stdout.write('{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ts1","content":"cut \\ud83d ok"}]}}\n')
+            sys.stdout.flush()
+            delta('hi'); use({'type': 'text', 'text': 'hi'})
+            sys.stdout.write('{"type":"result","subtype":"success","is_error":false,"result":"done \\ud83d","usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{}}\n')
+            sys.stdout.flush(); continue
         if 'NULOUT' in t:
             use({'type': 'tool_use', 'id': 'tn1', 'name': 'Bash', 'input': {'command': 'head -c 8 /bin/ls'}})
             res('tn1', 'ELF\x00tail')
@@ -118,6 +133,21 @@ def codex():
             elif 'CRASH' in t: log(ev='crash'); os._exit(1)
             if 'ERRONCE' in t and starts_count() == 1:
                 out({'method': 'turn/completed', 'params': {'turn': {'id': turn, 'status': 'failed', 'error': {'message': 'rate_limit'}}}}); continue
+            if 'STEERREFUSE' in t:
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'first'}})
+                log(ev='waiting'); s = inp()
+                assert s.get('method') == 'turn/steer', s
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'first'}}})
+                done('completed')
+                out({'id': s['id'], 'error': {'code': -32000, 'message': 'no active turn'}})
+                m2 = inp()
+                assert m2.get('method') == 'turn/start', m2
+                t2 = 'tu-%d' % m2['id']
+                out({'id': m2['id'], 'result': {'turn': {'id': t2}}})
+                stxt = m2['params']['input'][0]['text']
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'recovered:' + stxt}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'recovered:' + stxt}}})
+                out({'method': 'turn/completed', 'params': {'turn': {'id': t2, 'status': 'completed'}}}); continue
             if 'STEER' in t:
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'working...'}})
                 log(ev='waiting'); s = inp()
@@ -170,6 +200,15 @@ def agy():
             elif 'CRASH' in t: log(ev='crash'); os._exit(1)
             if 'ERRONCE' in t and starts_count() == 1:
                 out({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32000, 'message': 'backend_error'}}); continue
+            if 'STEERERR' in t:
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'part1'}})
+                log(ev='waiting'); s = inp()
+                out({'jsonrpc': '2.0', 'id': s['id'], 'error': {'code': -32000, 'message': 'busy'}})
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'ct1', 'status': 'completed', 'name': 'Bash',
+                     'rawInput': {'command': 'true'}, 'rawOutput': {'output': 'ok'}})
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'part2'}})
+                ok({'stopReason': 'end_turn', 'usage': {'inputTokens': 5, 'cachedReadTokens': 0, 'cachedWriteTokens': 0, 'outputTokens': 2}})
+                continue
             if 'STEER' in t:
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'working...'}})
                 log(ev='waiting'); s = inp()
@@ -965,7 +1004,7 @@ class T(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         tools = [x for x in self.b.records() if x['t'] == 'tool']
         self.assertEqual(len(tools), 1)
-        self.assertEqual(tools[0]['out'], 'ELF')
+        self.assertEqual(tools[0]['out'], 'ELF\ufffdtail')
 
     def test_close_child_sigkill_fallback(self):
         b = Box(FAKE_IGNTERM='1')
@@ -1077,6 +1116,89 @@ class T(unittest.TestCase):
             self.assertEqual(len(b2.starts()), 1)
         finally:
             b2.close()
+
+    def test_lone_surrogate_and_blank_line(self):
+        r = self.b.run('-p', 'SURROGATE')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), 'hi')
+        tools = [x for x in self.b.records() if x['t'] == 'tool']
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0]['out'], 'cut \ufffd ok')
+        # Whitespace-only input in REPL must not start a turn
+        b2 = Box()
+        try:
+            r2 = b2.run(stdin='   \t  \n/quit\n')
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(len(b2.starts()), 0)
+        finally:
+            b2.close()
+
+    def test_audit2_steering_races_all_drivers(self):
+        import pty, select
+        def run_pty(drv, first_msg, steer_msg, wait_for):
+            b = Box()
+            master, slave = pty.openpty()
+            env = dict(b.env, TERM='xterm-256color', LANG='C.UTF-8')
+            proc = subprocess.Popen([MINAR, '--driver', drv], stdin=slave, stdout=slave, stderr=slave, env=env, cwd=b.cwd, close_fds=True)
+            os.close(slave)
+            buf = bytearray()
+            def drain(needle=None, timeout=5.0):
+                end = time.time() + timeout
+                while time.time() < end:
+                    r, _, _ = select.select([master], [], [], 0.05)
+                    if r:
+                        try:
+                            c = os.read(master, 4096)
+                            if not c: break
+                            buf.extend(c)
+                        except OSError:
+                            break
+                    if needle and needle in buf: return True
+                return needle is None or needle in buf
+            try:
+                self.assertTrue(drain(('[' + drv + ']').encode()))
+                os.write(master, (first_msg + '\r').encode())
+                b.wait_ev(ev='waiting')
+                os.write(master, (steer_msg + '\r').encode())
+                self.assertTrue(drain(wait_for), buf.decode('utf-8', 'replace'))
+                time.sleep(0.15)
+                os.write(master, b'/quit\r')
+                drain(timeout=3.0)
+                proc.wait(timeout=10)
+            finally:
+                os.close(master)
+                if proc.poll() is None: proc.kill(); proc.wait()
+            out = buf.decode('utf-8', 'replace')
+            assert_clean(out)
+            self.assertEqual(proc.returncode, 0, f'{drv}: {out}')
+            return b, out
+
+        # 1. claude P1-2: result reports old uuid -> minar waits for steered turn's result
+        b1, _ = run_pty('claude', 'STEERRACE q1', 'late steer', b'after-steer')
+        try:
+            asst = [x['text'] for x in b1.records() if x['t'] == 'assistant']
+            self.assertEqual(asst, ['working\nafter-steer'])
+            users = [e['msg'] for e in b1.events(ev='recv') if e['msg'].get('type') == 'user']
+            self.assertTrue(all(m.get('uuid', '').startswith('minar-') for m in users))
+        finally:
+            b1.close()
+
+        # 2. codex P2-1: turn/steer refused after turn/completed -> falls back to turn/start
+        b2, _ = run_pty('codex', 'STEERREFUSE q1', 'followup', b'recovered:followup')
+        try:
+            asst = [x['text'] for x in b2.records() if x['t'] == 'assistant']
+            self.assertEqual(asst, ['first\nrecovered:followup'])
+        finally:
+            b2.close()
+
+        # 3. agy P1-4 + P2-5: steer RPC error preserves old turn (1 start, no retry) & separates text blocks in transcript
+        b3, _ = run_pty('agy', 'STEERERR q1', 'try steer', b'part2')
+        try:
+            self.assertEqual(len(b3.starts()), 1)
+            asst = [x['text'] for x in b3.records() if x['t'] == 'assistant']
+            self.assertEqual(asst, ['part1\npart2'])
+        finally:
+            b3.close()
 
 
 if __name__ == '__main__':
