@@ -15,7 +15,18 @@ drv = os.path.basename(sys.argv[0])
 LOG, WIN = os.environ['FAKE_LOG'], int(os.environ.get('FAKE_WIN', '1000000'))
 
 def emit(*args, stdin=None):
-    return subprocess.run([os.environ['MINAR_BIN'], 'call', *args], input=stdin, capture_output=True, text=True)
+    kw = {'input': stdin} if stdin is not None else {'stdin': subprocess.DEVNULL}
+    return subprocess.run([os.environ['MINAR_BIN'], 'call', *args], capture_output=True, text=True, **kw)
+
+def reply(msg, done_ev='ok'):
+    r = emit('post', msg)
+    assert r.returncode == 0, r.stdout
+    return emit('done', done_ev)
+
+def ask(msg, q):
+    r = emit('post', msg)
+    assert r.returncode == 0, r.stdout
+    return emit('need_human', q)
 
 def log(**k):
     k.update(pid=os.getpid(), drv=drv)
@@ -75,7 +86,7 @@ def claude():
         if 'SET_TITLE:' in t:
             val = t.split('SET_TITLE:', 1)[1].split('\n', 1)[0]
             rt = emit('title', val)
-            emit('done', 'ok')
+            reply(rt.stdout.strip(), 'ok')
             delta(rt.stdout.strip())
             fin()
             continue
@@ -84,15 +95,25 @@ def claude():
             assert r_st.returncode == 0 and '"driver":"claude"' in r_st.stdout and '"cwd":' in r_st.stdout, r_st.stdout
             r_bad = emit('need_human')
             assert r_bad.returncode == 1 and '"ok":false' in r_bad.stdout, (r_bad.returncode, r_bad.stdout)
+            r_nodone = emit('done', 'too early')
+            assert r_nodone.returncode == 1 and 'call post' in r_nodone.stdout, (r_nodone.returncode, r_nodone.stdout)
+            r_nonh = emit('need_human', 'too early')
+            assert r_nonh.returncode == 1 and 'call post' in r_nonh.stdout, (r_nonh.returncode, r_nonh.stdout)
+            r_epost = emit('post')
+            assert r_epost.returncode == 1 and 'post requires' in r_epost.stdout, (r_epost.returncode, r_epost.stdout)
             r_unk = emit('don', 'typo')
             assert r_unk.returncode == 1 and '"unknown tool"' in r_unk.stdout, (r_unk.returncode, r_unk.stdout)
             r3 = emit('handoff')
             assert r3.returncode == 0 and '"ok":true' in r3.stdout, r3.stdout
+            r_pjson = emit('post', '{"raw":true}')
+            assert r_pjson.returncode == 0, r_pjson.stdout
+            r_pstdin = emit('post', stdin='line1\nline2\n')
+            assert r_pstdin.returncode == 0, r_pstdin.stdout
             r4 = emit('done', '{"checked":true}')
             assert r4.returncode == 0, r4.stdout
-            delta('events ok'); use({'type': 'text', 'text': 'events ok'}); fin(5); continue
+            delta('internal monologue only'); use({'type': 'text', 'text': 'internal monologue only'}); fin(5); continue
         if 'NH_WITH_WORK' in t:
-            r = emit('need_human', 'which port?')
+            r = ask('Which port should I use?', 'which port?')
             assert r.returncode == 0, r.stdout
             use({'type': 'tool_use', 'id': 'tnh0', 'name': 'Bash', 'input': {'command': 'emit need_human'}})
             res('tnh0', r.stdout)
@@ -100,7 +121,7 @@ def claude():
             res('tnhw', 'done prep')
             msg = 'Asked and finished unblocked prep.'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
-        if 'TOOL_NO_TAG' in t or ('No host call received' in t and os.environ.get('FAKE_TOOL_NOTAG')):
+        if 'TOOL_NO_TAG' in t or ('No turn-end host call received' in t and os.environ.get('FAKE_TOOL_NOTAG')):
             use({'type': 'tool_use', 'id': 'tnt', 'name': 'Bash', 'input': {'command': 'check'}})
             res('tnt', 'ok')
             msg = 'checked, still no event'
@@ -117,25 +138,25 @@ def claude():
                 res('tn%d' % nudge_step, 'ok')
                 msg = 'finished step %d, next step soon' % nudge_step
                 delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
-            emit('done', 'all 3 steps')
             msg = 'all 3 steps complete'
+            reply(msg, 'all 3 steps')
             nudge_step = 0
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if 'NEED_HUMAN' in t:
-            emit('need_human', 'choose port')
             msg = 'Which port should I bind?'
+            ask(msg, 'choose port')
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if 'need_human shown; user can steer anytime' in t:
             use({'type': 'tool_use', 'id': 'tnh1', 'name': 'Bash', 'input': {'command': 'prep unblocked'}})
             res('tnh1', 'prepped')
-            emit('need_human', 'choose port')
             msg = 'Prepped everything else; still need port.'
+            ask(msg, 'choose port')
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if t.strip() == '8080':
-            emit('done', 'bound 8080')
             msg = 'Bound port 8080.'
+            reply(msg, 'bound 8080')
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
-        if 'STUBBORN' in t or 'No host call received' in t:
+        if 'STUBBORN' in t or 'No turn-end host call received' in t:
             msg = 'just chatting without event'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if 'HANG' in t: delta('hanging'); hang()
@@ -160,20 +181,20 @@ def claude():
             out({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'working'}]}})
             out({'type': 'result', 'subtype': 'success', 'is_error': False, 'queued_turn_count': 0,
                  'user_message_uuids': [m.get('uuid')], 'usage': {'input_tokens': 5, 'output_tokens': 2}, 'modelUsage': {}})
-            emit('done', 'steerrace')
+            reply('after-steer', 'steerrace')
             delta('after-steer'); use({'type': 'text', 'text': 'after-steer'})
             out({'type': 'result', 'subtype': 'success', 'is_error': False, 'queued_turn_count': 0,
                  'user_message_uuids': [s.get('uuid')], 'usage': {'input_tokens': 5, 'output_tokens': 2}, 'modelUsage': {}}); continue
         if 'STEER' in t:
             delta('working...'); log(ev='waiting'); s = inp()
             stxt = s['message']['content'][0]['text']
-            emit('done', 'steered')
+            reply('working... -> ' + stxt, 'steered')
             delta(' -> ' + stxt); use({'type': 'text', 'text': 'working... -> ' + stxt})
             out({'type': 'result', 'subtype': 'success', 'is_error': False,
                  'usage': {'input_tokens': 10, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0, 'output_tokens': 5},
                  'modelUsage': {'claude-x': {'contextWindow': WIN}}}); continue
         if 'MID_HO_NH' in t and starts_count() == 1:
-            emit('need_human', 'which port?')
+            ask('Which port?', 'which port?')
             use({'type': 'tool_use', 'id': 'mh1', 'name': 'Bash', 'input': {'command': 'echo step1'}})
             res('mh1', 'step1-ok')
             c = inp()
@@ -206,7 +227,7 @@ def claude():
             use({'type': 'tool_use', 'id': 'ts1', 'name': 'Bash', 'input': {'command': 'echo emoji'}})
             sys.stdout.write('{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ts1","content":"cut \\ud83d ok"}]}}\n')
             sys.stdout.flush()
-            emit('done', 'surrogate')
+            reply('hi', 'surrogate')
             delta('hi'); use({'type': 'text', 'text': 'hi'})
             sys.stdout.write('{"type":"result","subtype":"success","is_error":false,"result":"done \\ud83d","usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{}}\n')
             sys.stdout.flush(); continue
@@ -219,7 +240,7 @@ def claude():
         if 'THINK' in t:
             out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'plan: '}}})
             out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'check claude'}}})
-        emit('done', 'ok')
+        reply('Hello from claude', 'ok')
         delta('Hello '); delta('from claude')
         use({'type': 'text', 'text': 'Hello from claude'})
         fin()
@@ -266,7 +287,7 @@ def codex():
                 t2 = 'tu-%d' % m2['id']
                 out({'id': m2['id'], 'result': {'turn': {'id': t2}}})
                 stxt = m2['params']['input'][0]['text']
-                emit('done', 'hotloop-ok')
+                reply('fallback:' + stxt, 'hotloop-ok')
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'fallback:' + stxt}})
                 out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'fallback:' + stxt}}})
                 out({'method': 'turn/completed', 'params': {'turn': {'id': t2, 'status': 'completed'}}}); continue
@@ -285,7 +306,7 @@ def codex():
                 t2 = 'tu-%d' % m2['id']
                 out({'id': m2['id'], 'result': {'turn': {'id': t2}}})
                 stxt = m2['params']['input'][0]['text']
-                emit('done', 'both')
+                reply('both:' + stxt.replace('\n', '|'), 'both')
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'both:' + stxt.replace('\n', '|')}})
                 out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'both:' + stxt.replace('\n', '|')}}})
                 out({'method': 'turn/completed', 'params': {'turn': {'id': t2, 'status': 'completed'}}}); continue
@@ -301,7 +322,7 @@ def codex():
                 t2 = 'tu-%d' % m2['id']
                 out({'id': m2['id'], 'result': {'turn': {'id': t2}}})
                 stxt = m2['params']['input'][0]['text']
-                emit('done', 'recovered')
+                reply('recovered:' + stxt, 'recovered')
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'recovered:' + stxt}})
                 out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'recovered:' + stxt}}})
                 out({'method': 'turn/completed', 'params': {'turn': {'id': t2, 'status': 'completed'}}}); continue
@@ -311,7 +332,7 @@ def codex():
                 assert s.get('method') == 'turn/steer' and s['params']['expectedTurnId'] == turn, s
                 stxt = s['params']['input'][0]['text']
                 out({'id': s['id'], 'result': {'turnId': turn}})
-                emit('done', 'steered')
+                reply('working... -> ' + stxt, 'steered')
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': ' -> ' + stxt}})
                 out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'working... -> ' + stxt}}})
                 done('completed'); continue
@@ -338,7 +359,7 @@ def codex():
                 out({'method': 'item/reasoning/summaryTextDelta', 'params': {'delta': 'step 2'}})
             if 'STUBBORN' in t: stubborn = True
             if not stubborn:
-                emit('done', 'ok')
+                reply('Hello from codex', 'ok')
             for d in ('Hello ', 'from codex'): out({'method': 'item/agentMessage/delta', 'params': {'delta': d}})
             out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'Hello from codex'}}})
             out({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
@@ -375,7 +396,7 @@ def agy():
                 out({'jsonrpc': '2.0', 'id': s['id'], 'error': {'code': -32000, 'message': 'busy'}})
                 upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'ct1', 'status': 'completed', 'name': 'Bash',
                      'rawInput': {'command': 'true'}, 'rawOutput': {'output': 'ok'}})
-                emit('done', 'steererr')
+                reply('part2', 'steererr')
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'part2'}})
                 ok({'stopReason': 'end_turn', 'usage': {'inputTokens': 5, 'cachedReadTokens': 0, 'cachedWriteTokens': 0, 'outputTokens': 2}})
                 continue
@@ -385,7 +406,7 @@ def agy():
                 assert s.get('method') == 'session/prompt', s
                 stxt = s['params']['prompt'][0]['text']
                 ok({'stopReason': 'end_turn', 'usage': {'inputTokens': 10, 'cachedReadTokens': 2, 'cachedWriteTokens': 0, 'outputTokens': 3}})
-                emit('done', 'steered')
+                reply('working... -> ' + stxt, 'steered')
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': ' -> ' + stxt}})
                 out({'jsonrpc': '2.0', 'id': s['id'], 'result': {'stopReason': 'end_turn',
                      'usage': {'inputTokens': 20, 'cachedReadTokens': 4, 'cachedWriteTokens': 0, 'outputTokens': 7}}})
@@ -414,7 +435,7 @@ def agy():
             if 'THINK' in t:
                 upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'gemini '}})
                 upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'reasoning summary'}})
-            emit('done', 'ok')
+            reply('Hello from agy', 'ok')
             for d in ('Hello ', 'from agy'):
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': d}})
             upd({'sessionUpdate': 'usage_update', 'used': n, 'size': WIN})
@@ -529,15 +550,16 @@ class T(unittest.TestCase):
         self.assertEqual(p.stdout.count('Hello from claude'), 2, p.stdout)   # streamed once, not repeated
         self.assertIn('ctx 5000 handoff at 750000 window 1000000', p.stdout)
         r = b.records()
-        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'host', 'assistant', 'user', 'tool', 'host', 'assistant'])
+        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'host', 'host', 'assistant', 'user', 'tool', 'host', 'host', 'assistant'])
         self.assertEqual(r[0]['driver'], 'claude'); self.assertIsNone(r[0]['model']); self.assertEqual(r[0]['cwd'], b.cwd)
         self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('WebSearch', 'q two', 'two-out'))
         self.assertEqual((r[3]['name'], r[3]['in'], r[3]['out']), ('Bash', 'echo one', 'one-out'))
-        self.assertEqual((r[4]['tool'], r[4]['arg']), ('done', 'ok'))
-        self.assertEqual((r[5]['text'], r[5]['ctx']), ('Hello from claude', 100))
-        big = r[7]['out']
+        self.assertEqual((r[4]['tool'], r[4]['arg']), ('post', 'Hello from claude'))
+        self.assertEqual((r[5]['tool'], r[5]['arg']), ('done', 'ok'))
+        self.assertEqual((r[6]['text'], r[6]['ctx']), ('Hello from claude', 100))
+        big = r[8]['out']
         self.assertEqual(big, 'A' * 16384 + '\n...[omitted 7232 bytes]...\n' + 'B' * 16384)
-        self.assertEqual(r[9]['ctx'], 5000)
+        self.assertEqual(r[11]['ctx'], 5000)
         self.assertEqual(len(b.events(ev='eof')), 1)    # /quit closed stdin
 
     def test_env_override_kept(self):
@@ -571,11 +593,11 @@ class T(unittest.TestCase):
         self.assertEqual(p.stdout.count('Hello from codex'), 2, p.stdout)
         self.assertIn('ctx 777 handoff at 750000 window 1000000', p.stdout)
         r = b.records()
-        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'host', 'assistant', 'user', 'tool', 'tool', 'host', 'assistant'])
+        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'tool', 'host', 'host', 'assistant', 'user', 'tool', 'tool', 'host', 'host', 'assistant'])
         self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('Bash', 'ls', 'file.txt\n'))
         self.assertEqual((r[3]['name'], r[3]['in']), ('WebSearch', 'weather'))
-        self.assertEqual(len(r[7]['out']), 32768 + len('\n...[omitted 7232 bytes]...\n'))
-        self.assertEqual((r[5]['text'], r[5]['ctx'], r[10]['ctx']), ('Hello from codex', 100, 777))
+        self.assertEqual(len(r[8]['out']), 32768 + len('\n...[omitted 7232 bytes]...\n'))
+        self.assertEqual((r[6]['text'], r[6]['ctx'], r[12]['ctx']), ('Hello from codex', 100, 777))
 
     def test_codex_model(self):
         self.b.run('--driver', 'codex', '--model', 'gpt-x', '-p', 'hi')
@@ -600,11 +622,11 @@ class T(unittest.TestCase):
         self.assertEqual(p.stdout.count('Hello from agy'), 2, p.stdout)
         self.assertIn('ctx 4242 handoff at 750000 window 1000000', p.stdout)
         r = b.records()
-        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'host', 'assistant', 'user', 'tool', 'host', 'assistant'])
+        self.assertEqual([x['t'] for x in r], ['meta', 'user', 'tool', 'host', 'host', 'assistant', 'user', 'tool', 'host', 'host', 'assistant'])
         self.assertEqual(r[0]['model'], 'gem-9')
         self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('Bash', 'ls', 'file.txt'))
-        self.assertIn('[omitted 7232 bytes]', r[6]['out'])
-        self.assertEqual((r[4]['text'], r[8]['ctx']), ('Hello from agy', 4242))
+        self.assertIn('[omitted 7232 bytes]', r[7]['out'])
+        self.assertEqual((r[5]['text'], r[10]['ctx']), ('Hello from agy', 4242))
 
     def test_agy_no_model(self):
         self.b.run('--driver', 'agy', '-p', 'hi')
@@ -646,7 +668,7 @@ class T(unittest.TestCase):
         self.assertTrue(b.events(ev='eof', pid=p1), 'old process not closed')
         new = b.prompts(p2)[0]
         path = os.path.join(b.minar, 'sessions', sid + '.jsonl')
-        self.assertTrue(new.startswith('[minar] New context window for session %s. Transcript: %s ' % (sid, path)), new)
+        self.assertTrue(new.startswith('[minar] New context window for session %s. Cwd: %s. Transcript: %s ' % (sid, b.cwd, path)), new)
         self.assertNotIn('summar', new.lower())
 
     def test_handoff_ratio_all_drivers(self):
@@ -717,8 +739,8 @@ class T(unittest.TestCase):
         with open(path, 'a') as f: f.write('{"t":"us')        # crash mid-write
         self.assertEqual(b.run('--resume', sid, '-p', 'again').returncode, 0)
         with open(path) as f: lines = f.read().split('\n')
-        self.assertEqual(lines[4], '{"t":"us')
-        self.assertEqual([json.loads(l)['t'] for l in lines[5:] if l], ['meta', 'user', 'host', 'assistant'])
+        self.assertEqual(lines[5], '{"t":"us')
+        self.assertEqual([json.loads(l)['t'] for l in lines[6:] if l], ['meta', 'user', 'host', 'host', 'assistant'])
 
     def test_print_and_resume(self):
         b = self.b
@@ -733,7 +755,7 @@ class T(unittest.TestCase):
         self.assertEqual(b.sessions(), [sid + '.jsonl'])
         last = b.prompts(b.starts()[1]['pid'])[0]
         self.assertTrue(last.startswith('[minar] New context window for session ' + sid) and last.endswith('---\nagain'))
-        self.assertEqual([r['t'] for r in b.records()], ['meta', 'user', 'host', 'assistant'] * 2)
+        self.assertEqual([r['t'] for r in b.records()], ['meta', 'user', 'host', 'host', 'assistant'] * 2)
         self.assertEqual(b.run('--resume', 'nope', '-p', 'x').returncode, 1)
 
     def test_missing_binary(self):
@@ -814,7 +836,8 @@ class T(unittest.TestCase):
                 self.assertEqual(len(b.starts()), 1, d)
                 self.assertTrue(any(cancel[d](e['msg']) for e in b.events(ev='recv')), d)
                 self.assertEqual(b.prompts()[1], 'after')
-                self.assertIn('partial', out)
+                self.assertIn('partial', err)
+                self.assertNotIn('partial', out)
                 self.assertIn('Hello from ' + d, out)
                 self.assertFalse(b.events(ev='sigterm'))
             finally: b.close()
@@ -1207,7 +1230,7 @@ class T(unittest.TestCase):
                 self.assertIn('Previous attempt failed.', p2)
                 self.assertTrue(p2.endswith('\nCRASHONCE do task'), p2[-80:])
                 types = [x['t'] for x in b.records()]
-                self.assertEqual(types, ['meta', 'user', 'tool', 'meta', 'host', 'assistant'], drv)
+                self.assertEqual(types, ['meta', 'user', 'tool', 'meta', 'host', 'host', 'assistant'], drv)
             finally:
                 b.close()
 
@@ -1225,7 +1248,7 @@ class T(unittest.TestCase):
                 self.assertIn('New context window for session', p2)
                 self.assertIn('Previous attempt failed.', p2)
                 types = [x['t'] for x in b.records()]
-                self.assertEqual(types, ['meta', 'user', 'meta', 'host', 'assistant'], drv)
+                self.assertEqual(types, ['meta', 'user', 'meta', 'host', 'host', 'assistant'], drv)
             finally:
                 b.close()
 
@@ -1405,10 +1428,16 @@ class T(unittest.TestCase):
             # handoff call forced a fresh process for turn 2 even with ctx=100
             self.assertEqual(len(b.starts()), 2)
             evs = [x for x in b.records() if x['t'] == 'host']
-            self.assertEqual([(e['tool'], e.get('arg')) for e in evs[:2]], [
+            self.assertEqual([(e['tool'], e.get('arg')) for e in evs[:4]], [
                 ('handoff', None),
+                ('post', '{"raw":true}'),
+                ('post', 'line1\nline2'),
                 ('done', {'checked': True}),
             ])
+            # Posted replies go to stdout; ordinary assistant text stays weakened on stderr only
+            self.assertIn('{"raw":true}\nline1\nline2\n', r.stdout)
+            self.assertNotIn('internal monologue only', r.stdout)
+            self.assertIn('internal monologue only', r.stderr)
         finally:
             b.close()
 
@@ -1869,30 +1898,30 @@ class T(unittest.TestCase):
                                  'function': {'name': 'Bash', 'arguments': '{"command":"echo step1"}'}}]}}]})
                         send_ev({'choices': [], 'usage': {'prompt_tokens': 800000, 'completion_tokens': 10}})
                     elif n == 2:
-                        cmd = f'"{MINAR}" call done rotated'
+                        cmd = f'"{MINAR}" call post "done after rotate" && "{MINAR}" call done rotated'
                         send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'c2', 'type': 'function',
                                  'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
                         send_ev({'choices': [], 'usage': {'prompt_tokens': 200, 'completion_tokens': 10}})
                     else:
-                        send_ev({'choices': [{'delta': {'content': 'done after rotate'}}]})
+                        send_ev({'choices': [{'delta': {'content': 'internal after rotate'}}]})
                         send_ev({'choices': [], 'usage': {'prompt_tokens': 250, 'completion_tokens': 5}})
                 elif mode['kind'] == 'normal' and n == 1:
                     send_ev({'choices': [{'delta': {'reasoning_content': 'think ', 'reasoning_details': [{'type': 'reasoning.text', 'text': 'think ', 'index': 0}]}}]})
                     send_ev({'choices': [{'delta': {'reasoning_content': 'more', 'reasoning_details': [{'type': 'reasoning.text', 'text': 'more', 'index': 0}]}}]})
-                    cmd = f'echo oa-ok && "{MINAR}" call done verified'
+                    cmd = f'echo oa-ok && "{MINAR}" call post "Hello from openai" && "{MINAR}" call done verified'
                     arg = json.dumps({'command': cmd})
                     send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'tc_1', 'type': 'function', 'function': {'name': 'Bash', 'arguments': arg[:10]}}]}}]})
                     send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': arg[10:]}}]}}]})
                     send_ev({'choices': [], 'usage': {'prompt_tokens': 300, 'completion_tokens': 20, 'prompt_tokens_details': {'cached_tokens': 50}}})
                 else:
                     if mode['kind'] == 'retry429':
-                        cmd = f'"{MINAR}" call done after429'
+                        cmd = f'"{MINAR}" call post "Hello after 429" && "{MINAR}" call done after429'
                         if n == 2:
                             send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'tc_r', 'type': 'function', 'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
                             send_ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
                             self.wfile.write(b'data: [DONE]\n\n'); return
-                    send_ev({'choices': [{'delta': {'content': 'Hello '}}]})
-                    send_ev({'choices': [{'delta': {'content': 'from openai'}}]})
+                    send_ev({'choices': [{'delta': {'content': 'internal '}}]})
+                    send_ev({'choices': [{'delta': {'content': 'scratchpad'}}]})
                     send_ev({'choices': [], 'usage': {'prompt_tokens': 400, 'completion_tokens': 15, 'prompt_tokens_details': {'cached_tokens': 100}}})
                 self.wfile.write(b'data: [DONE]\n\n')
 
@@ -1909,9 +1938,17 @@ class T(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.strip(), 'Hello from openai')
                 self.assertIn('think more', r.stderr)
+                self.assertIn('internal scratchpad', r.stderr)
+                self.assertNotIn('internal scratchpad', r.stdout)
+                # Tool header appears before host side-effect note
+                self.assertLess(r.stderr.index('Bash: echo oa-ok'), r.stderr.index('[minar] done: verified'))
                 self.assertEqual(len(reqs), 2)
                 self.assertEqual(reqs[0][0], 'Bearer sk-test-123')
                 self.assertEqual(reqs[0][1]['reasoning_effort'], 'medium')
+                # [minar] instructions sent in system role, user message kept pure
+                self.assertEqual(reqs[0][1]['messages'][0]['role'], 'system')
+                self.assertIn('[minar] Session ', reqs[0][1]['messages'][0]['content'])
+                self.assertEqual(reqs[0][1]['messages'][1], {'role': 'user', 'content': 'do task'})
                 # Verify assistant message in req #2 preserved reasoning_content & merged reasoning_details
                 asst = [m for m in reqs[1][1]['messages'] if m['role'] == 'assistant'][0]
                 self.assertEqual(asst['reasoning_content'], 'think more')
@@ -1943,9 +1980,11 @@ class T(unittest.TestCase):
                 self.assertEqual(r3.returncode, 0, r3.stderr)
                 self.assertIn('mid-turn; rotating window', r3.stderr)
                 self.assertEqual(len(reqs), 3)
-                # Request 2 is a fresh window (only 1 user message with New context window)
-                self.assertEqual(len(reqs[1][1]['messages']), 1)
+                # Request 2 is a fresh window (system header with New context window + user handoff msg)
+                self.assertEqual(len(reqs[1][1]['messages']), 2)
+                self.assertEqual(reqs[1][1]['messages'][0]['role'], 'system')
                 self.assertIn('New context window for session', reqs[1][1]['messages'][0]['content'])
+                self.assertEqual(reqs[1][1]['messages'][1]['role'], 'user')
             finally:
                 b3.close()
 

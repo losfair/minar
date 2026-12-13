@@ -50,12 +50,16 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   host tools over a local `AF_UNIX` socket (`MINAR_SOCK`, auto-injected with
   `MINAR_BIN`). Calls receive a synchronous JSON response (`{"ok":true,...}`) and
   non-query calls are logged to the JSONL transcript (`{"t":"host", ...}`):
-  - `minar call done "<evidence>"` — mark the turn finished & verified.
-  - `minar call need_human "<question>"` — non-blocking question shown immediately
-    to the user (who can answer anytime via mid-turn steering); the agent keeps
-    working on unblocked tasks and only pauses for human input when truly blocked
-    (staying alive even in `-p` mode until the human replies and calls `done`, or
-    stdin closes / Ctrl-C).
+  - `minar call post "<msg>"` (or stdin/heredoc, e.g. `minar call post <<'EOF'`) —
+    deliver a message to the user on `stdout` (ordinary assistant text is rendered
+    dimmed on `stderr` like reasoning summary and does not reach `stdout`).
+  - `minar call done "<evidence>"` — mark the turn finished & verified (requires
+    at least one `post` in the current turn).
+  - `minar call need_human "<question>"` — non-blocking pause for a real user
+    decision (asked visibly via `post` first; the user can answer anytime via
+    mid-turn steering); the agent keeps working on unblocked tasks and only pauses
+    for human input when truly blocked (staying alive even in `-p` mode until the
+    human replies and calls `done`, or stdin closes / Ctrl-C).
   - `minar call title "<short title>"` — set the session title once the topic is
     clear (collapsed to one line, <=30 chars, trailing `./。` stripped, updates
     terminal title via OSC 0; at most 2 retitles after >=5 user messages, never
