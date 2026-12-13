@@ -172,11 +172,21 @@ def claude():
             out({'type': 'result', 'subtype': 'success', 'is_error': False,
                  'usage': {'input_tokens': 10, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0, 'output_tokens': 5},
                  'modelUsage': {'claude-x': {'contextWindow': WIN}}}); continue
-        if 'MID_HO' in t and starts_count() == 1:
-            out({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'mh1', 'name': 'Bash', 'input': {'command': 'echo step1'}}],
-                 'usage': {'input_tokens': 100, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0}}})
+        if 'MID_HO_NH' in t and starts_count() == 1:
+            emit('need_human', 'which port?')
+            use({'type': 'tool_use', 'id': 'mh1', 'name': 'Bash', 'input': {'command': 'echo step1'}})
             res('mh1', 'step1-ok')
-            use({'type': 'text', 'text': 'working...'})
+            c = inp()
+            out({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': c['request_id']}})
+            out({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'terminal_reason': 'aborted_tools'})
+            continue
+        if 'MID_HO_NH' in t and starts_count() == 2:
+            # Second window finishes remaining unblocked work without calling done or need_human again -> must still pause for human reply
+            delta('still waiting on port'); use({'type': 'text', 'text': 'still waiting on port'}); fin(); continue
+        if 'MID_HO' in t and starts_count() == 1:
+            # Usage arrives on assistant(tool_use); minar must NOT cancel until tool_result completes!
+            use({'type': 'tool_use', 'id': 'mh1', 'name': 'Bash', 'input': {'command': 'echo step1'}})
+            res('mh1', 'step1-ok')
             c = inp()
             assert c.get('type') == 'control_request' and c['request'].get('subtype') == 'interrupt', c
             out({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': c['request_id']}})
@@ -306,8 +316,8 @@ def codex():
                 out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'working... -> ' + stxt}}})
                 done('completed'); continue
             if 'MID_HO' in t and starts_count() == 1:
-                out({'method': 'item/completed', 'params': {'item': {'type': 'commandExecution', 'command': 'echo step1', 'aggregatedOutput': 'step1-ok'}}})
                 out({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {'last': {'inputTokens': n}, 'total': {'inputTokens': 500, 'cachedInputTokens': 100, 'outputTokens': 20}, 'modelContextWindow': WIN}}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'commandExecution', 'command': 'echo step1', 'aggregatedOutput': 'step1-ok'}}})
                 c = inp()
                 assert c.get('method') == 'turn/interrupt', c
                 out({'id': c['id'], 'result': {}})
@@ -381,9 +391,9 @@ def agy():
                      'usage': {'inputTokens': 20, 'cachedReadTokens': 4, 'cachedWriteTokens': 0, 'outputTokens': 7}}})
                 continue
             if 'MID_HO' in t and starts_count() == 1:
+                upd({'sessionUpdate': 'usage_update', 'used': n, 'size': WIN})
                 upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'mh1', 'status': 'completed', 'name': 'Bash',
                      'rawInput': {'command': 'echo step1'}, 'rawOutput': {'output': 'step1-ok'}})
-                upd({'sessionUpdate': 'usage_update', 'used': n, 'size': WIN})
                 c = inp()
                 assert c.get('method') == 'session/cancel', c
                 ok({'stopReason': 'cancelled', 'usage': {'inputTokens': 100, 'cachedReadTokens': 0, 'cachedWriteTokens': 0, 'outputTokens': 10}})
@@ -1758,6 +1768,17 @@ class T(unittest.TestCase):
                 self.assertIn('Hello from ' + drv, r.stdout, drv)
             finally:
                 b.close()
+
+        # 1b. P2-2: need_human emitted before mid-turn rotation is preserved into the rotated window
+        b_nh = Box()
+        try:
+            r_nh = b_nh.run('-p', 'MID_HO_NH CTX=750000 task', stdin='8080\n')
+            assert_clean(r_nh.stderr)
+            self.assertEqual(r_nh.returncode, 0, r_nh.stderr)
+            self.assertIn('mid-turn; rotating window', r_nh.stderr)
+            self.assertIn('blocked on need_human; waiting for reply', r_nh.stderr)
+        finally:
+            b_nh.close()
 
         # 2. P2-1: stale host call arriving during codex handshake is rejected with "no active turn"
         import socket

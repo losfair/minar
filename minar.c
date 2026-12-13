@@ -565,7 +565,7 @@ static void handle_steer(char *l) {
     note("steered: %s", cl);
     steered = 1;
     if (turn_ev == EV_NEED_HUMAN || turn_ev == EV_DONE) turn_ev = EV_NONE;
-    drv->steer(cl);
+    if (!mid_ho) drv->steer(cl);
     free(cl);
 }
 
@@ -1481,8 +1481,9 @@ static int turn(const char *msg) {
         json_t *j;
         r = 0;
         if (attempt == 0) intr = 0;
+        if (!(mid_ho && turn_ev == EV_NEED_HUMAN)) turn_ev = EV_NONE;
         intr_seen = mid_ho = last_exit = steer_eof = turn_tools = 0;
-        turn_ev = EV_NONE, want_handoff = 0;
+        want_handoff = 0;
         if (drv == OPENAI) {
             if (!oa_msgs) {
                 ctx = 0;
@@ -1521,10 +1522,11 @@ static int turn(const char *msg) {
             free(full);
             ui_mode(UI_WAIT);
             while (!r && (j = read_msg())) {
+                int t0 = turn_tools;
                 r = drv->line(j);
                 json_decref(j);
                 long long mlim = (win || handoff_at >= 1.0) ? limit() : (long long)(1000000 * handoff_at);
-                if (!r && !mid_ho && !intr_seen && turn_ev != EV_DONE && turn_tools > 0 && ctx >= mlim) {
+                if (!r && !mid_ho && !intr_seen && turn_ev != EV_DONE && turn_tools > t0 && ctx >= mlim) {
                     mid_ho = 1;
                     note("ctx %lld >= %lld mid-turn; rotating window", ctx, mlim);
                     drv->cancel();
