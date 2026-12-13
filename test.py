@@ -77,13 +77,11 @@ def claude():
             assert r_st.returncode == 0 and '"driver":"claude"' in r_st.stdout, r_st.stdout
             r_bad = emit('need_human')
             assert r_bad.returncode == 1 and '"ok":false' in r_bad.stdout, (r_bad.returncode, r_bad.stdout)
-            r1 = emit('progress', 'step 1 done')
-            assert r1.returncode == 0 and '"ok":true' in r1.stdout, r1.stdout
-            r2 = emit('metric', '{"loss":0.25}')
-            assert r2.returncode == 0 and '"ok":true' in r2.stdout, r2.stdout
+            r_unk = emit('don', 'typo')
+            assert r_unk.returncode == 1 and '"unknown tool"' in r_unk.stdout, (r_unk.returncode, r_unk.stdout)
             r3 = emit('handoff')
             assert r3.returncode == 0 and '"ok":true' in r3.stdout, r3.stdout
-            r4 = emit('done', 'all checked')
+            r4 = emit('done', '{"checked":true}')
             assert r4.returncode == 0, r4.stdout
             delta('events ok'); use({'type': 'text', 'text': 'events ok'}); fin(5); continue
         if 'NH_WITH_WORK' in t:
@@ -1365,7 +1363,8 @@ class T(unittest.TestCase):
             b3.close()
 
     def test_host_tool_protocol(self):
-        # 1. Bidirectional status query + custom text/JSON calls + agent-requested handoff + validation error
+        import socket
+        # 1. Bidirectional status query + unknown tool rejection + JSON arg + agent-requested handoff
         b = Box()
         try:
             r = b.run(stdin='HOST_EVENTS\nsecond\n/quit\n')
@@ -1373,11 +1372,9 @@ class T(unittest.TestCase):
             # handoff call forced a fresh process for turn 2 even with ctx=100
             self.assertEqual(len(b.starts()), 2)
             evs = [x for x in b.records() if x['t'] == 'host']
-            self.assertEqual([(e['tool'], e.get('arg')) for e in evs[:4]], [
-                ('progress', 'step 1 done'),
-                ('metric', {'loss': 0.25}),
+            self.assertEqual([(e['tool'], e.get('arg')) for e in evs[:2]], [
                 ('handoff', None),
-                ('done', 'all checked'),
+                ('done', {'checked': True}),
             ])
         finally:
             b.close()
@@ -1398,8 +1395,8 @@ class T(unittest.TestCase):
         self.assertEqual(r3.returncode, 2)
         self.assertIn('MINAR_SOCK is not set', r3.stderr)
 
-        # 4. Host socket file is cleaned up after normal exit
-        tmpd = tempfile.mkdtemp(prefix='minar-sock-')
+        # 4. Host socket file is cleaned up after normal exit; unwritable TMPDIR falls back to /tmp (P2-c)
+        tmpd = tempfile.mkdtemp(prefix='minar-sock-', dir='/tmp')
         try:
             b4 = Box(TMPDIR=tmpd)
             try:
@@ -1410,6 +1407,68 @@ class T(unittest.TestCase):
                 b4.close()
         finally:
             os.rmdir(tmpd)
+        b4b = Box(TMPDIR='/nonexistent-minar-dir-xyz')
+        try:
+            r4b = b4b.run('-p', 'hi')
+            self.assertEqual(r4b.returncode, 0, r4b.stderr)
+        finally:
+            b4b.close()
+
+        # 5. Stale connection queued between turns is drained with "no active turn" (P2-a)
+        tmpd5 = tempfile.mkdtemp(prefix='minar-p2a-', dir='/tmp')
+        try:
+            b5 = Box(TMPDIR=tmpd5)
+            try:
+                p = b5.popen()
+                sp = os.path.join(tmpd5, f'minar-{p.pid}.sock')
+                end = time.time() + 5.0
+                while not os.path.exists(sp) and time.time() < end:
+                    time.sleep(0.02)
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(5.0)
+                s.connect(sp)
+                s.sendall(b'{"tool":"done","arg":"STALE"}\n')
+                p.stdin.write('STUBBORN\n/quit\n'); p.stdin.flush()
+                resp = s.recv(4096)
+                s.close()
+                _, err = p.communicate(timeout=15)
+                assert_clean(err)
+                self.assertIn(b'no active turn', resp)
+                self.assertNotIn('STALE', err)
+                self.assertIn('nudging (1/2)', err)
+            finally:
+                b5.close()
+        finally:
+            if os.path.exists(tmpd5):
+                for f in os.listdir(tmpd5): os.unlink(os.path.join(tmpd5, f))
+                os.rmdir(tmpd5)
+
+        # 6. Slow-drip host client is interrupted immediately by SIGINT (P2-b)
+        tmpd6 = tempfile.mkdtemp(prefix='minar-p2b-', dir='/tmp')
+        try:
+            b6 = Box(TMPDIR=tmpd6)
+            try:
+                p = b6.popen('-p', 'SLOW')
+                b6.wait_ev(ev='waiting')
+                sp = os.path.join(tmpd6, f'minar-{p.pid}.sock')
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(sp)
+                s.sendall(b'{')  # incomplete frame, never sends '\n'
+                time.sleep(0.15)
+                t0 = time.time()
+                p.send_signal(signal.SIGINT)
+                _, err = p.communicate(timeout=5)
+                dt = time.time() - t0
+                s.close()
+                assert_clean(err)
+                self.assertEqual(p.returncode, 130, err)
+                self.assertLess(dt, 1.5, f'SIGINT stalled on slow host client ({dt:.2f}s)')
+            finally:
+                b6.close()
+        finally:
+            if os.path.exists(tmpd6):
+                for f in os.listdir(tmpd6): os.unlink(os.path.join(tmpd6, f))
+                os.rmdir(tmpd6)
 
     def test_audit3_regressions(self):
         # 1. P1-1: API error with text must NOT reset backoff (must escalate 1s -> 2s)

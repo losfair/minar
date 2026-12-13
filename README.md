@@ -46,7 +46,8 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
     stdin closes / Ctrl-C).
   - `minar call handoff` — request a fresh context window on the next turn.
   - `minar call status` — query live host session/context/token state as JSON.
-  - `minar call <tool> [arg...]` — call any custom host tool/event (JSON `{...}`/`[...]` args are parsed automatically, plain text kept as string).
+  - JSON `{...}`/`[...]` arguments are parsed automatically (plain text kept as string);
+    unknown tool names return `{"ok":false,"error":"unknown tool"}` (exit code 1).
   - If a turn ends without `done` or `need_human`, minar nudges the agent to keep
     working (capped at 2 consecutive no-tool nudges and 10 nudges total).
 - `-p` exit codes: `0` = `done`, `1` = failed to exec driver binary, `2` = bad args,

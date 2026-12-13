@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <jansson.h>
 #include <locale.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -582,7 +583,7 @@ static void handle_steer(char *l) {
     logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cl));
     note("steered: %s", cl);
     steered = 1;
-    if (turn_ev == EV_NEED_HUMAN) turn_ev = EV_NONE;
+    if (turn_ev == EV_NEED_HUMAN || turn_ev == EV_DONE) turn_ev = EV_NONE;
     drv->steer(cl);
     free(cl);
 }
@@ -625,13 +626,25 @@ static int sock_send(int fd, json_t *j) {
     return err;
 }
 
-static char *sock_recv(int fd) {
+static char *sock_recv(int fd, int timeout_s, int check_intr) {
     Buf b = {0};
     char tmp[4096];
-    for (ssize_t k; b.n < HOST_MAX && !memchr(b.p ? b.p : "", '\n', b.n); ) {
-        k = read(fd, tmp, sizeof tmp);
+    struct timespec dl, cur;
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += timeout_s;
+    while (b.n < HOST_MAX && !memchr(b.p ? b.p : "", '\n', b.n)) {
+        if (check_intr && intr) { free(b.p); return NULL; }
+        clock_gettime(CLOCK_MONOTONIC, &cur);
+        long ms = (dl.tv_sec - cur.tv_sec) * 1000L + (dl.tv_nsec - cur.tv_nsec) / 1000000L;
+        if (ms <= 0) { free(b.p); return NULL; }
+        struct pollfd pfd = {fd, POLLIN, 0};
+        int pr = poll(&pfd, 1, (int)ms);
+        if (pr == 0) { free(b.p); return NULL; }
+        if (pr < 0) { if (errno == EINTR) continue; free(b.p); return NULL; }
+        ssize_t k = read(fd, tmp, sizeof tmp);
         if (k > 0) buf_add(&b, tmp, (size_t)k);
-        else if (!(k < 0 && errno == EINTR)) break;
+        else if (k == 0) break;
+        else if (errno != EINTR) { free(b.p); return NULL; }
     }
     char *nl = b.p ? memchr(b.p, '\n', b.n) : NULL;
     if (nl) *nl = 0;
@@ -651,33 +664,32 @@ static json_t *host_dispatch(json_t *req) {
                          "tokens", "input", (json_int_t)(base_in + win_in),
                          "cached", (json_int_t)(base_cached + win_cached),
                          "output", (json_int_t)(base_out + win_out));
+    if (!eq(tool, "done") && !eq(tool, "need_human") && !eq(tool, "handoff"))
+        return json_pack("{s:b,s:s}", "ok", 0, "error", "unknown tool");
     if (eq(tool, "need_human") && (!arg || (tx && !*tx)))
         return json_pack("{s:b,s:s}", "ok", 0, "error", "need_human requires a message");
-    char *ct = utf8_clean(tool), *ctx_s = tx && *tx ? utf8_clean(tx) : NULL;
-    json_t *rec = json_pack("{s:s,s:I,s:s}", "t", "host", "ts", now(), "tool", ct);
+    char *ctx_s = tx && *tx ? utf8_clean(tx) : NULL;
+    json_t *rec = json_pack("{s:s,s:I,s:s}", "t", "host", "ts", now(), "tool", tool);
     if (ctx_s) json_object_set_new(rec, "arg", json_string(ctx_s));
     else if (arg) json_object_set(rec, "arg", arg);
     logj(rec);
     json_t *resp;
-    if (eq(ct, "done")) {
+    if (eq(tool, "done")) {
         turn_ev = EV_DONE;
         note("done%s%s", ctx_s ? ": " : "", ctx_s ? ctx_s : "");
         resp = json_pack("{s:b,s:s}", "ok", 1, "tool", "done");
-    } else if (eq(ct, "need_human")) {
+    } else if (eq(tool, "need_human")) {
         turn_ev = EV_NEED_HUMAN;
         note("need_human: %s (type anytime to reply)", ctx_s ? ctx_s : "(json)");
         resp = json_pack("{s:b,s:s,s:s}", "ok", 1, "tool", "need_human", "note",
                          "shown to user; continue unblocked work now, or end turn when fully blocked");
-    } else if (eq(ct, "handoff")) {
+    } else {
         want_handoff = 1;
         note("handoff requested by agent");
         resp = json_pack("{s:b,s:s,s:s}", "ok", 1, "tool", "handoff", "note",
                          "next turn will open a fresh context window");
-    } else {
-        note("host %s%s%s", ct, ctx_s ? ": " : "", ctx_s ? ctx_s : "");
-        resp = json_pack("{s:b,s:s}", "ok", 1, "tool", ct);
     }
-    free(ct), free(ctx_s);
+    free(ctx_s);
     return resp;
 }
 
@@ -685,34 +697,57 @@ static void host_accept(void) {
     int cfd = accept(host_fd, NULL, NULL);
     if (cfd < 0) return;
     struct timeval tv = {2, 0};
-    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    char *line = sock_recv(cfd);
-    json_t *req = line ? parse_line(line) : NULL;
+    char *line = sock_recv(cfd, 2, 1);
+    if (!intr) {
+        json_t *req = line ? parse_line(line) : NULL;
+        sock_send(cfd, req ? host_dispatch(req) : json_pack("{s:b,s:s}", "ok", 0, "error", "invalid json"));
+        json_decref(req);
+    }
     free(line);
-    sock_send(cfd, req ? host_dispatch(req) : json_pack("{s:b,s:s}", "ok", 0, "error", "invalid json"));
-    json_decref(req);
     close(cfd);
 }
 
-static void host_init(void) {
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp || !*tmp || strlen(tmp) > 64) tmp = "/tmp";
-    snprintf(sock_path, sizeof sock_path, "%s/minar-%ld.sock", tmp, (long)getpid());
-    unlink(sock_path);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0 || fd >= FD_SETSIZE) { if (fd >= 0) close(fd); sock_path[0] = 0; return; }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    struct sockaddr_un sa = {0};
-    sa.sun_family = AF_UNIX;
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
-    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) || listen(fd, 16)) {
-        close(fd), unlink(sock_path), sock_path[0] = 0;
-        return;
+static void host_drain(void) {
+    if (host_fd < 0) return;
+    for (;;) {
+        struct pollfd pfd = {host_fd, POLLIN, 0};
+        if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) break;
+        int cfd = accept(host_fd, NULL, NULL);
+        if (cfd < 0) break;
+        struct timeval tv = {0, 200000};
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        sock_send(cfd, json_pack("{s:b,s:s}", "ok", 0, "error", "no active turn"));
+        close(cfd);
     }
-    host_fd = fd;
-    setenv("MINAR_SOCK", sock_path, 1);
-    setenv("MINAR_BIN", self_bin, 1);
+}
+
+static void host_init(void) {
+    unsetenv("MINAR_SOCK");
+    const char *dirs[2] = {getenv("TMPDIR"), "/tmp"};
+    int err = 0;
+    for (int i = 0; i < 2; i++) {
+        const char *tmp = dirs[i];
+        if (!tmp || !*tmp || strlen(tmp) > 64) continue;
+        if (i == 1 && dirs[0] && eq(dirs[0], "/tmp")) continue;
+        snprintf(sock_path, sizeof sock_path, "%s/minar-%ld.sock", tmp, (long)getpid());
+        unlink(sock_path);
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0 || fd >= FD_SETSIZE) { err = fd < 0 ? errno : EMFILE; if (fd >= 0) close(fd); sock_path[0] = 0; break; }
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        struct sockaddr_un sa = {0};
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
+        if (!bind(fd, (struct sockaddr *)&sa, sizeof sa) && !listen(fd, 16)) {
+            host_fd = fd;
+            setenv("MINAR_SOCK", sock_path, 1);
+            setenv("MINAR_BIN", self_bin, 1);
+            return;
+        }
+        err = errno;
+        close(fd), unlink(sock_path), sock_path[0] = 0;
+    }
+    note("host socket failed: %s", strerror(err ? err : ENOENT));
 }
 
 static void host_close(void) {
@@ -757,7 +792,7 @@ static int cmd_call(int argc, char **argv) {
     }
     int werr = sock_send(fd, req);
     shutdown(fd, SHUT_WR);
-    char *line = sock_recv(fd);
+    char *line = sock_recv(fd, 10, 0);
     close(fd);
     if (werr || !line) { fputs("minar call: no response from host\n", stderr); free(line); return 1; }
     puts(line);
@@ -1187,6 +1222,7 @@ static int turn(const char *msg) {
         ch.steer_q.n = 0;
         if (can_steer) steer_rd.len = steer_rd.off = steer_rd.scan = 0;
         streamed = need_opening = 0;
+        host_drain();
         in_turn = 1;
         drv->send(full);
         free(full);
