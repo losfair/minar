@@ -78,7 +78,7 @@ def claude():
         if 'NEED_HUMAN' in t:
             msg = 'Which port should I bind?\n[need_human] choose port'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
-        if 'Your [need_human] question has been shown' in t:
+        if '[need_human] shown; user can steer anytime' in t:
             use({'type': 'tool_use', 'id': 'tnh1', 'name': 'Bash', 'input': {'command': 'prep unblocked'}})
             res('tnh1', 'prepped')
             msg = 'Prepped everything else; still need port.\n[need_human] choose port'
@@ -86,7 +86,7 @@ def claude():
         if t.strip() == '8080':
             msg = 'Bound port 8080.\n[done]'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
-        if 'STUBBORN' in t or 'ended without a terminal state' in t:
+        if 'STUBBORN' in t or 'No `[done]`/`[need_human]` state' in t:
             msg = 'just chatting without state'
             delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if 'HANG' in t: delta('hanging'); hang()
@@ -498,7 +498,7 @@ class T(unittest.TestCase):
         self.assertTrue(b.events(ev='eof', pid=p1), 'old process not closed')
         new = b.prompts(p2)[0]
         path = os.path.join(b.minar, 'sessions', sid + '.jsonl')
-        self.assertTrue(new.startswith('[minar] New context window for session %s. Earlier transcript: %s ' % (sid, path)), new)
+        self.assertTrue(new.startswith('[minar] New context window for session %s. Transcript: %s ' % (sid, path)), new)
         self.assertNotIn('summar', new.lower())
 
     def test_handoff_ratio_all_drivers(self):
@@ -613,14 +613,14 @@ class T(unittest.TestCase):
     def test_digest_empty_absent(self):
         pr = self.first_prompt()
         self.assertNotIn('<memory', pr)
-        self.assertNotIn('Project notes', pr)
+        self.assertNotIn('Projects (', pr)
 
     def test_digest_9k(self):
         os.makedirs(self.b.minar)
         body = (b'x' * 99 + b'\n') * 90
         pr = self.first_prompt(body)
         self.assertEqual(memory_of(pr), body.decode())
-        self.assertIn('digest.md is 9000 bytes; condense it to <= 8 KB', pr)
+        self.assertIn('digest.md: 9000 B; condense <=8 KB', pr)
 
     def test_digest_20k_utf8(self):
         os.makedirs(self.b.minar)
@@ -630,7 +630,7 @@ class T(unittest.TestCase):
         self.assertTrue(body.startswith(m))
         self.assertLessEqual(len(m.encode()), 16384)
         self.assertGreater(len(m.encode()), 16384 - 4)
-        self.assertIn('is 21000 bytes, truncated at 16 KB', pr)
+        self.assertIn(': 21000 B, truncated at 16 KB', pr)
 
     def test_digest_20k_lines(self):
         os.makedirs(self.b.minar)
@@ -646,7 +646,7 @@ class T(unittest.TestCase):
         for n, size in (('b.md', 25 * 1024), ('a.md', 10), ('notes.txt', 5)):
             with open(os.path.join(pd, n), 'w') as f: f.write('x' * size)
         pr = self.first_prompt()
-        self.assertIn('\nProject notes (~/.minar/projects/): a.md, b.md (over 24 KB, condense)\n---\ngo', pr)
+        self.assertIn('\nProjects (~/.minar/projects/): a.md, b.md (>24 KB)\n---\ngo', pr)
         self.assertNotIn('x' * 10, pr)
 
     # --- two-stage Ctrl-C ---
@@ -830,88 +830,34 @@ class T(unittest.TestCase):
             'tokens input 3050 cached 1800 output 68',
         ], tok_lines)
 
-    def test_skills_discovery_override_and_invoke(self):
-        # Global skills in ~/.minar/skills/ + project-local override in <cwd>/.agents/skills/
+    def test_skills_discovery_override(self):
+        # Bitter Lesson skills: list SKILL.md paths only (project-local overrides global), no YAML parsing or /skill expansion
         g_dep = os.path.join(self.b.home, '.minar', 'skills', 'deploy')
         g_big = os.path.join(self.b.home, '.minar', 'skills', 'huge')
         l_dep = os.path.join(self.b.cwd, '.agents', 'skills', 'deploy')
         l_rev = os.path.join(self.b.cwd, '.agents', 'skills', 'review')
         for d in (g_dep, g_big, l_dep, l_rev): os.makedirs(d, exist_ok=True)
-        with open(os.path.join(g_dep, 'SKILL.md'), 'w') as f:
-            f.write('---\nname: deploy\ndescription: "Global deploy"\n---\nGLOBAL_BODY\n')
-        with open(os.path.join(l_dep, 'SKILL.md'), 'w') as f:
-            f.write('---\nname: deploy\ndescription: "Local deploy override"\n---\nLOCAL_BODY\n')
-        with open(os.path.join(l_rev, 'SKILL.md'), 'w') as f:
-            f.write('---\nname: review\ndescription: Code review checklist\n---\nREVIEW_BODY\n')
-        with open(os.path.join(g_big, 'SKILL.md'), 'w') as f:
-            f.write('---\nname: huge\ndescription: Oversized\n---\n' + ('x' * 26000) + '\n')
+        with open(os.path.join(g_dep, 'SKILL.md'), 'w') as f: f.write('GLOBAL_BODY\n')
+        with open(os.path.join(l_dep, 'SKILL.md'), 'w') as f: f.write('LOCAL_BODY\n')
+        with open(os.path.join(l_rev, 'SKILL.md'), 'w') as f: f.write('REVIEW_BODY\n')
+        with open(os.path.join(g_big, 'SKILL.md'), 'w') as f: f.write(('x' * 26000) + '\n')
 
-        r = self.b.run(stdin='/deploy staging\n/notaskill\n/quit\n')
+        r = self.b.run(stdin='/deploy\nuse deploy skill\n/quit\n')
         assert_clean(r.stderr)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('unknown command: /notaskill', r.stderr)
+        self.assertIn('unknown command: /deploy', r.stderr)
         ps = self.b.prompts()
         self.assertEqual(len(ps), 1)
         p0 = ps[0]
-        # Progressive disclosure index in opening: local override wins, huge flagged, bodies NOT injected in index
-        self.assertIn('Skills (read SKILL.md via Bash', p0)
-        self.assertIn('- deploy (' + os.path.join(l_dep, 'SKILL.md') + '): Local deploy override', p0)
-        self.assertNotIn('Global deploy', p0)
-        self.assertIn('- review (' + os.path.join(l_rev, 'SKILL.md') + '): Code review checklist', p0)
-        self.assertIn('- huge (' + os.path.join(g_big, 'SKILL.md') + '): Oversized (over 24 KB, condense)', p0)
-        self.assertNotIn('REVIEW_BODY', p0)
-        # Explicit /deploy staging expands local deploy SKILL.md body + args
-        self.assertIn('<skill name="deploy" path="' + os.path.join(l_dep, 'SKILL.md') + '">', p0)
-        self.assertIn('LOCAL_BODY', p0)
+        want = ('Skills (read SKILL.md via Bash): '
+                f'deploy ({os.path.join(l_dep, "SKILL.md")}), '
+                f'huge ({os.path.join(g_big, "SKILL.md")}, >24 KB), '
+                f'review ({os.path.join(l_rev, "SKILL.md")})\n')
+        self.assertIn(want, p0)
         self.assertNotIn('GLOBAL_BODY', p0)
-        self.assertTrue(p0.endswith('</skill>\nstaging'), p0[-80:])
-
-    def test_pty_skill_tab_completion(self):
-        import pty, select
-        g_dep = os.path.join(self.b.home, '.minar', 'skills', 'deploy')
-        os.makedirs(g_dep, exist_ok=True)
-        with open(os.path.join(g_dep, 'SKILL.md'), 'w') as f:
-            f.write('---\nname: deploy\ndescription: Deploy app\n---\nDEPLOY_STEP\n')
-        master, slave = pty.openpty()
-        env = self.b.env.copy()
-        env['TERM'] = 'xterm-256color'
-        env['LANG'] = 'C.UTF-8'
-        proc = subprocess.Popen([MINAR], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
-        os.close(slave)
-        buf = bytearray()
-        def drain(wait_for=None, timeout=5.0):
-            end = time.time() + timeout
-            while time.time() < end:
-                r, _, _ = select.select([master], [], [], 0.05)
-                if r:
-                    try:
-                        chunk = os.read(master, 4096)
-                        if not chunk: break
-                        buf.extend(chunk)
-                    except OSError:
-                        break
-                if wait_for and wait_for in buf:
-                    return True
-            return wait_for is None or wait_for in buf
-        try:
-            self.assertTrue(drain(b'[claude]'), buf.decode('utf-8', 'replace'))
-            os.write(master, b'/dep\tprod\r')
-            self.assertTrue(drain(b'Hello from claude'), buf.decode('utf-8', 'replace'))
-            time.sleep(0.15)
-            os.write(master, b'/quit\r')
-            drain(timeout=3.0)
-            proc.wait(timeout=10)
-        finally:
-            os.close(master)
-            if proc.poll() is None:
-                proc.kill(); proc.wait()
-        out = buf.decode('utf-8', 'replace')
-        assert_clean(out)
-        self.assertEqual(proc.returncode, 0, out)
-        ps = self.b.prompts()
-        self.assertEqual(len(ps), 1)
-        self.assertIn('DEPLOY_STEP', ps[0])
-        self.assertTrue(ps[0].endswith('</skill>\nprod'), ps[0][-80:])
+        self.assertNotIn('LOCAL_BODY', p0)
+        self.assertNotIn('REVIEW_BODY', p0)
+        self.assertTrue(p0.endswith('---\nuse deploy skill'), p0[-80:])
 
     def test_reasoning_summary_all_drivers(self):
         cases = [
@@ -1100,13 +1046,13 @@ class T(unittest.TestCase):
             try:
                 r = b.run('--driver', drv, '-p', 'CRASHONCE do task')
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
-                self.assertIn('retrying in 1s (attempt 1, fresh context window via handoff', r.stderr)
+                self.assertIn('retrying in 1s (attempt 1, handoff', r.stderr)
                 self.assertEqual(r.stdout.strip(), 'Hello from ' + drv + '\n[done]')
                 sts = b.starts()
                 self.assertEqual(len(sts), 2, drv)
                 p2 = b.prompts(sts[1]['pid'])[0]
                 self.assertIn('New context window for session', p2)
-                self.assertIn('The previous attempt failed or exited mid-turn', p2)
+                self.assertIn('Previous attempt failed.', p2)
                 self.assertTrue(p2.endswith('\nCRASHONCE do task'), p2[-80:])
                 types = [x['t'] for x in b.records()]
                 self.assertEqual(types, ['meta', 'user', 'tool', 'meta', 'assistant'], drv)
@@ -1119,13 +1065,13 @@ class T(unittest.TestCase):
             try:
                 r = b.run('--driver', drv, '-p', 'ERRONCE do task')
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
-                self.assertIn('retrying in 1s (attempt 1, fresh context window via handoff', r.stderr)
+                self.assertIn('retrying in 1s (attempt 1, handoff', r.stderr)
                 self.assertEqual(r.stdout.strip(), 'Hello from ' + drv + '\n[done]')
                 sts = b.starts()
                 self.assertEqual(len(sts), 2, drv)
                 p2 = b.prompts(sts[1]['pid'])[0]
                 self.assertIn('New context window for session', p2)
-                self.assertIn('The previous attempt failed or exited mid-turn', p2)
+                self.assertIn('Previous attempt failed.', p2)
                 types = [x['t'] for x in b.records()]
                 self.assertEqual(types, ['meta', 'user', 'meta', 'assistant'], drv)
             finally:
@@ -1253,7 +1199,7 @@ class T(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn('all 3 steps complete', r.stdout)
             self.assertEqual(len(b1.prompts()), 3)
-            nudges = [l for l in r.stderr.splitlines() if 'nudging to continue' in l]
+            nudges = [l for l in r.stderr.splitlines() if 'nudging (' in l]
             self.assertEqual(len(nudges), 2, nudges)
             self.assertTrue(all('(1/2)' in l for l in nudges), nudges)
         finally:
@@ -1265,7 +1211,7 @@ class T(unittest.TestCase):
             r = b2.run('-p', 'NEED_HUMAN', stdin='8080\n')
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn('[need_human] shown; continuing unblocked work', r.stderr)
-            self.assertIn('blocked on [need_human]; waiting for your reply', r.stderr)
+            self.assertIn('blocked on [need_human]; waiting for reply', r.stderr)
             self.assertIn('Bound port 8080.', r.stdout)
             self.assertEqual(len(b2.prompts()), 3)
             self.assertEqual(len(b2.starts()), 1)
@@ -1290,8 +1236,8 @@ class T(unittest.TestCase):
             r = b3.run('-p', 'STUBBORN')
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(len(b3.prompts()), 3)
-            self.assertIn('nudging to continue (1/2)', r.stderr)
-            self.assertIn('nudging to continue (2/2)', r.stderr)
+            self.assertIn('nudging (1/2)', r.stderr)
+            self.assertIn('nudging (2/2)', r.stderr)
         finally:
             b3.close()
 

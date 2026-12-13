@@ -202,7 +202,7 @@ static Buf text;
 static Rd steer_rd = {.fd = 0};
 static struct { char *id, *name, *in; } slot[SLOTS];
 static void status(void);
-static void make_prompt(char *b, size_t sz);
+static char *read_line(int stop_on_intr);
 
 static int eq(const char *a, const char *b) { return a && !strcmp(a, b); }
 static json_t *jp(json_t *j, const char *path) {
@@ -320,17 +320,7 @@ static char *slurp(const char *path, size_t *len) {
 
 static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-typedef struct { char *name, *desc, *path; off_t size; } Skill;
-typedef struct { Skill *v; size_t n; } Skills;
-
-static char *trim_yaml(char *s) {
-    while (*s == ' ' || *s == '\t') s++;
-    size_t n = strlen(s);
-    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) s[--n] = 0;
-    if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') || (s[0] == '\'' && s[n - 1] == '\''))) { s[n - 1] = 0; s++; }
-    return s;
-}
-static void scan_skills_dir(const char *dir, Skills *out) {
+static void list_skills(const char *dir, char ***v, size_t *n) {
     DIR *d = opendir(dir);
     struct dirent *e;
     while (d && (e = readdir(d))) {
@@ -339,75 +329,25 @@ static void scan_skills_dir(const char *dir, Skills *out) {
         buf_fmt(&p, "%s%s/SKILL.md", dir, e->d_name);
         struct stat st;
         if (stat(p.p, &st) || !S_ISREG(st.st_mode)) { free(p.p); continue; }
-        char hdr[4096], *nm = NULL, *ds = NULL;
-        FILE *f = fopen(p.p, "r");
-        if (f) {
-            size_t r = fread(hdr, 1, sizeof hdr - 1, f);
-            hdr[r] = 0;
-            fclose(f);
-            if (!strncmp(hdr, "---", 3) && (hdr[3] == '\n' || hdr[3] == '\r')) {
-                char *q = strchr(hdr, '\n');
-                while (q && *(++q)) {
-                    char *nl = strchr(q, '\n');
-                    if (nl) *nl = 0;
-                    if (!strncmp(q, "---", 3) && (!q[3] || q[3] == '\r' || q[3] == ' ')) break;
-                    if (!nm && !strncmp(q, "name:", 5)) nm = strdup(trim_yaml(q + 5));
-                    else if (!ds && !strncmp(q, "description:", 12)) ds = strdup(trim_yaml(q + 12));
-                    q = nl;
-                }
-            }
+        size_t nl = strlen(e->d_name), dup = 0;
+        for (size_t i = 0; i < *n; i++)
+            if (!strncmp((*v)[i], e->d_name, nl) && (*v)[i][nl] == ' ') { dup = 1; break; }
+        if (!dup) {
+            Buf item = {0};
+            buf_fmt(&item, "%s (%s%s)", e->d_name, p.p, st.st_size > PROJECT_SOFT ? ", >24 KB" : "");
+            *v = realloc(*v, (*n + 1) * sizeof **v);
+            (*v)[(*n)++] = item.p;
         }
-        if (!nm || !*nm) { free(nm); nm = strdup(e->d_name); }
-        int dup = 0;
-        for (size_t i = 0; i < out->n; i++) if (eq(out->v[i].name, nm)) { dup = 1; break; }
-        if (dup) { free(nm), free(ds), free(p.p); continue; }
-        out->v = realloc(out->v, (out->n + 1) * sizeof *out->v);
-        out->v[out->n++] = (Skill){nm, ds ? ds : strdup(""), p.p, st.st_size};
+        free(p.p);
     }
     if (d) closedir(d);
-}
-static int cmpskill(const void *a, const void *b) { return strcmp(((const Skill *)a)->name, ((const Skill *)b)->name); }
-static Skills load_skills(void) {
-    Skills s = {0};
-    char *local = cat(cwd, "/.agents/skills/");
-    scan_skills_dir(local, &s);   /* project-local overrides global on name collision */
-    scan_skills_dir(skills_dir, &s);
-    free(local);
-    if (s.n) qsort(s.v, s.n, sizeof *s.v, cmpskill);
-    return s;
-}
-static void free_skills(Skills *s) {
-    for (size_t i = 0; i < s->n; i++) free(s->v[i].name), free(s->v[i].desc), free(s->v[i].path);
-    free(s->v);
-    s->v = NULL, s->n = 0;
-}
-static char *expand_skill(const char *l) {
-    size_t clen = strcspn(l + 1, " \t");
-    Skills sk = load_skills();
-    for (size_t i = 0; i < sk.n; i++) {
-        if (strlen(sk.v[i].name) == clen && !strncmp(sk.v[i].name, l + 1, clen)) {
-            size_t blen = 0;
-            char *body = slurp(sk.v[i].path, &blen);
-            const char *rest = l + 1 + clen + strspn(l + 1 + clen, " \t");
-            Buf m = {0};
-            buf_fmt(&m, "<skill name=\"%s\" path=\"%s\">\n%.*s%s</skill>\n%s",
-                    sk.v[i].name, sk.v[i].path, (int)blen, body ? body : "",
-                    blen && body && body[blen - 1] == '\n' ? "" : "\n",
-                    *rest ? rest : "Follow the skill instructions above.");
-            free(body);
-            free_skills(&sk);
-            return m.p;
-        }
-    }
-    free_skills(&sk);
-    return NULL;
 }
 
 /* Pointer header prepended to the first user message of a context window. */
 static char *opening(const char *msg) {
     Buf proj = {0}, skb = {0}, mem = {0}, o = {0};
-    char **names = NULL;
-    size_t cnt = 0, len = 0, i;
+    char **names = NULL, **sk = NULL;
+    size_t cnt = 0, skn = 0, len = 0, i;
     DIR *d = opendir(proj_dir);
     struct dirent *e;
     while (d && (e = readdir(d))) {
@@ -421,12 +361,24 @@ static char *opening(const char *msg) {
     for (i = 0; i < cnt; i++) {
         char *p = cat(proj_dir, names[i]);
         struct stat st;
-        buf_fmt(&proj, "%s%s%s", i ? ", " : "Project notes (~/.minar/projects/): ", names[i],
-                !stat(p, &st) && st.st_size > PROJECT_SOFT ? " (over 24 KB, condense)" : "");
+        buf_fmt(&proj, "%s%s%s", i ? ", " : "Projects (~/.minar/projects/): ", names[i],
+                !stat(p, &st) && st.st_size > PROJECT_SOFT ? " (>24 KB)" : "");
         free(p), free(names[i]);
     }
     if (cnt) buf_add(&proj, "\n", 1);
     free(names);
+
+    char *local = cat(cwd, "/.agents/skills/");
+    list_skills(local, &sk, &skn);   /* project-local overrides global on name collision */
+    list_skills(skills_dir, &sk, &skn);
+    free(local);
+    if (skn) qsort(sk, skn, sizeof *sk, cmpstr);
+    for (i = 0; i < skn; i++) {
+        buf_fmt(&skb, "%s%s", i ? ", " : "Skills (read SKILL.md via Bash): ", sk[i]);
+        free(sk[i]);
+    }
+    if (skn) buf_add(&skb, "\n", 1);
+    free(sk);
 
     char *dg = slurp(digest_path, &len);
     if (dg && len) {
@@ -439,37 +391,23 @@ static char *opening(const char *msg) {
         buf_fmt(&mem, "<memory path=\"%s\">\n%.*s%s</memory>\n", digest_path, (int)n, dg,
                 n && dg[n - 1] == '\n' ? "" : "\n");
         if (len > DIGEST_SOFT)
-            buf_fmt(&mem, "(%s is %zu bytes%s; condense it to <= 8 KB)\n", digest_path, len,
+            buf_fmt(&mem, "(%s: %zu B%s; condense <=8 KB)\n", digest_path, len,
                     n < len ? ", truncated at 16 KB" : "");
     }
     free(dg);
 
-    Skills sk = load_skills();
-    if (sk.n) {
-        buf_fmt(&skb, "Skills (read SKILL.md via Bash before using a relevant skill):\n");
-        for (i = 0; i < sk.n; i++)
-            buf_fmt(&skb, "- %s (%s)%s%s%s\n", sk.v[i].name, sk.v[i].path,
-                    sk.v[i].desc[0] ? ": " : "", sk.v[i].desc,
-                    sk.v[i].size > PROJECT_SOFT ? " (over 24 KB, condense)" : "");
-    }
-    free_skills(&sk);
-
     Buf src_hint = {0};
 #ifdef MINAR_HAS_SOURCE
-    buf_fmt(&src_hint, " `%s --source` prints this runtime's source if you ever need it.", self_bin);
+    buf_fmt(&src_hint, " Source: `%s --source`.", self_bin);
 #endif
-    buf_fmt(&o, "[minar] %s %s. %s: %s (JSONL, t=meta|user|tool|assistant; other sessions in ~/.minar/sessions/).\n"
-            "Use only Bash and WebSearch.%s "
-            "Global rules/facts go in %s (<= 8 KB); per-project notes go in ~/.minar/projects/<name>.md (<= 24 KB, read on demand). %s\n"
-            "End every reply with a final line starting with `[done]` (only when everything requested is finished and verified; a mid-task step is not done) "
-            "or `[need_human]` (only when a real unresolved question/decision blocks you). Otherwise do not stop—keep working now.\n%s%s%s---\n",
-            need_opening == 1 ? "Session" : "New context window for session", sess_id,
-            need_opening == 1 ? "Transcript" : "Earlier transcript", sess_path,
+    buf_fmt(&o, "[minar] %s %s. Transcript: %s (JSONL: meta|user|tool|assistant; sessions in ~/.minar/sessions/).%s\n"
+            "Tools: Bash, WebSearch. Memory: %s (<=8 KB), ~/.minar/projects/<name>.md (<=24 KB, on demand); update in place, no progress logs. %s\n"
+            "End every reply with `[done]` (all requested work finished & verified) or `[need_human]` (blocked on a real decision); otherwise keep working.\n%s%s%s---\n",
+            need_opening == 1 ? "Session" : "New context window for session", sess_id, sess_path,
             src_hint.p ? src_hint.p : "", digest_path,
             need_opening == 1
-                ? "Update in place, never log progress; for details or past sessions, search ~/.minar/sessions/*.jsonl via Bash (tail/rg/python3)."
-                : "Before acting on the message below, read back what you need from the tail of the transcript "
-                  "(and check earlier user messages/decisions if the session is long) via Bash (tail/rg/python3).",
+                ? "Search transcripts via Bash (tail/rg)."
+                : "Read needed context from the transcript tail (and earlier decisions) via Bash before acting.",
             proj.p ? proj.p : "", skb.p ? skb.p : "", mem.p ? mem.p : "");
     buf_add(&o, msg, strlen(msg));
     free(src_hint.p), free(proj.p), free(skb.p), free(mem.p);
@@ -616,19 +554,17 @@ static void handle_steer(char *l) {
     if (!*l) return;
     if (eq(l, "/status")) { status(); return; }
     if (cancelled) return;
-    char *expanded = NULL;
-    if (l[0] == '/' && !(expanded = expand_skill(l))) {
-        note("finish or Ctrl-C this turn before %.*s (only /status or /<skill> mid-turn)",
-             (int)strcspn(l, " \t"), l);
+    if (l[0] == '/') {
+        note("only /status allowed mid-turn (finish or Ctrl-C before %.*s)", (int)strcspn(l, " \t"), l);
         return;
     }
-    char *cl = utf8_clean(l), *cs = expanded ? utf8_clean(expanded) : strdup(cl);
+    char *cl = utf8_clean(l);
     add_history(cl);
     logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cl));
     note("steered: %s", cl);
     steered = steered_now = 1;
-    drv->steer(cs);
-    free(cl), free(cs), free(expanded);
+    drv->steer(cl);
+    free(cl);
 }
 
 static void poll_steer(void) {
@@ -1020,33 +956,6 @@ static int end_state(const char *s, size_t n) {
     return 0;
 }
 
-static char *read_human_reply(void) {
-    char pbuf[160];
-    note("blocked on [need_human]; waiting for your reply (Ctrl-D or Ctrl-C to stop)");
-    for (;;) {
-        intr = intr_seen = 0;
-        if (isatty(0)) {
-            make_prompt(pbuf, sizeof pbuf);
-            char *l = readline(pbuf);
-            if (!l) { fputc('\n', stderr); return NULL; }
-            char *p = l;
-            while (*p == ' ' || *p == '\t') p++;
-            if (!*p) { free(l); continue; }
-            add_history(p);
-            char *res = strdup(p);
-            free(l);
-            return res;
-        }
-        char *l;
-        int rr = rd_line(&steer_rd, &l);
-        if (rr <= 0) return NULL;
-        while (*l == ' ' || *l == '\t') l++;
-        size_t n = strlen(l);
-        while (n && (l[n - 1] == '\r' || l[n - 1] == ' ' || l[n - 1] == '\t')) l[--n] = 0;
-        if (*l) return strdup(l);
-    }
-}
-
 static int turn(const char *msg) {
     char *cmsg = utf8_clean(msg);
     int r = 2, logged_user = 0, backoff = 0, nudges = 0, nh_nudged = 0, phase = 0;
@@ -1067,20 +976,16 @@ static int turn(const char *msg) {
             logj(json_pack("{s:s,s:I,s:s,s:s?,s:s}", "t", "meta", "ts", now(), "driver", drv->name, "model", model, "cwd", ccwd));
         }
         char *body;
-        if (phase == 3) {
-            body = strdup("[minar] Your [need_human] question has been shown to the user (they can reply anytime via "
-                          "mid-turn steering). Keep working on everything not blocked by that question now. End with "
-                          "`[done]` once everything is finished, or repeat `[need_human]` only when no unblocked work remains.");
-        } else if (phase == 2) {
-            body = strdup("[minar] Your turn ended without a terminal state. If anything requested is still unfinished, "
-                          "keep working now instead of waiting for a reply. Only end with a final line starting with "
-                          "`[done]` (everything finished, with evidence) or `[need_human]` (a real unresolved "
-                          "question/decision that blocks you—do not ask permission to continue already-requested work).");
-        } else if (logged_user) {
+        if (phase == 3)
+            body = strdup("[minar] [need_human] shown; user can steer anytime. Continue unblocked work now; "
+                          "end with `[done]`, or repeat `[need_human]` only if fully blocked.");
+        else if (phase == 2)
+            body = strdup("[minar] No `[done]`/`[need_human]` state. Keep working if anything remains; "
+                          "end with `[done]` (verified) or `[need_human]` (truly blocked).");
+        else if (logged_user) {
             Buf b = {0};
-            buf_fmt(&b, "[minar] The previous attempt failed or exited mid-turn. Check the tail of the transcript "
-                        "(including any completed tool calls and mid-turn user messages), then continue and finish "
-                        "the request without repeating completed work%s%s", steered ? "." : ":\n", steered ? "" : cmsg);
+            buf_fmt(&b, "[minar] Previous attempt failed. Read the transcript tail and finish without repeating done work%s%s",
+                    steered ? "." : ":\n", steered ? "" : cmsg);
             body = b.p;
         } else {
             body = strdup(cmsg);
@@ -1089,7 +994,8 @@ static int turn(const char *msg) {
         }
         char *full = need_opening ? opening(body) : strdup(body);
         free(body);
-        text.n = steer_rd.len = steer_rd.off = steer_rd.scan = 0;
+        text.n = 0;
+        if (can_steer) steer_rd.len = steer_rd.off = steer_rd.scan = 0;
         streamed = cancelled = need_opening = 0;
         in_turn = 1;
         drv->send(full);
@@ -1104,7 +1010,7 @@ static int turn(const char *msg) {
             logj(json_pack("{s:s,s:I,s:s,s:I}", "t", "assistant", "ts", now(), "text", text.n ? text.p : "", "ctx", (json_int_t)ctx));
         if (r == 1) {
             if (ch.pid && ctx >= limit()) {
-                note("ctx %lld >= %lld: next message opens a new context window", ctx, limit());
+                note("ctx %lld >= %lld: next message opens a new window", ctx, limit());
                 close_child();
             }
             if (cancelled) break;
@@ -1117,7 +1023,8 @@ static int turn(const char *msg) {
                     continue;
                 }
                 if (!one_shot) break;    /* REPL prompt itself waits for the human */
-                char *reply = read_human_reply();
+                note("blocked on [need_human]; waiting for reply (Ctrl-D/Ctrl-C to stop)");
+                char *reply = read_line(1);
                 if (!reply) { note("stopped waiting for human input"); break; }
                 free(cmsg);
                 cmsg = utf8_clean(reply);
@@ -1127,13 +1034,12 @@ static int turn(const char *msg) {
             }
             if (turn_tools > 0) nudges = 0;
             if (++nudges > 2) break;
-            backoff = 0;
-            phase = 2;
-            note("no terminal state ([done]/[need_human]); nudging to continue (%d/2)", nudges);
+            backoff = 0, phase = 2;
+            note("no [done]/[need_human]; nudging (%d/2)", nudges);
             continue;
         }
         close_child();
-        phase = 1;
+        phase = 0;
 retry_check:
         if (cancelled || intr_seen || intr || last_exit == 127) break;
         if (turn_tools > 0 || text.n > 0) backoff = 0;   /* real progress resets retry count & backoff */
@@ -1143,7 +1049,7 @@ retry_check:
             ? base - (int)(((unsigned)now() * 2654435761u ^ (unsigned)getpid() ^ (unsigned)attempt) % (unsigned)(base / 4 + 1))
             : base;
         backoff++;
-        note("retrying in %ds (attempt %d, fresh context window via handoff; Ctrl-C to stop)", delay, backoff);
+        note("retrying in %ds (attempt %d, handoff; Ctrl-C to stop)", delay, backoff);
         if (pselect_intr(0, 0, delay) < 0) { note("retry cancelled"); break; }
     }
     free(cmsg);
@@ -1200,54 +1106,62 @@ static void make_prompt(char *b, size_t sz) {
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE);
 }
 
-static Skills comp_sk;
-static int comp_mode;             /* 1: /commands + /skills, 2: drivers */
+static char *read_line(int stop_on_intr) {
+    char pbuf[160];
+    for (;;) {
+        intr = intr_seen = 0;
+        char *raw = NULL, *l;
+        if (isatty(0)) {
+            make_prompt(pbuf, sizeof pbuf);
+            if (!(raw = readline(pbuf))) {
+                fputc('\n', stderr);
+                if (intr && !stop_on_intr) continue;
+                return NULL;
+            }
+            l = raw;
+        } else {
+            int rr = rd_line(&steer_rd, &l);
+            if (rr < 0) { if (!stop_on_intr) { fputc('\n', stderr); continue; } return NULL; }
+            if (rr == 0) return NULL;
+        }
+        while (*l == ' ' || *l == '\t') l++;
+        size_t n = strlen(l);
+        while (n && (l[n - 1] == ' ' || l[n - 1] == '\t' || l[n - 1] == '\r')) l[--n] = 0;
+        if (!*l) { free(raw); continue; }
+        if (isatty(0)) add_history(l);
+        char *res = strdup(l);
+        free(raw);
+        return res;
+    }
+}
+
+static int comp_mode;             /* 1: /commands, 2: drivers */
 static char *comp_gen(const char *t, int state) {
     static const char *const cmds[] = {"/handoff", "/switch", "/status", "/quit"};
     static const char *const drvs[] = {"claude", "codex", "agy"};
     static size_t idx;
     if (!state) idx = 0;
-    size_t n = strlen(t);
-    if (comp_mode == 2) {
-        while (idx < 3) { const char *s = drvs[idx++]; if (!strncmp(s, t, n)) return strdup(s); }
-        return NULL;
-    }
-    while (idx < 4) { const char *s = cmds[idx++]; if (!strncmp(s, t, n)) return strdup(s); }
-    while (idx - 4 < comp_sk.n) {
-        char *sc = cat("/", comp_sk.v[idx++ - 4].name);
-        int dup = 0;
-        for (size_t i = 0; i < 4; i++) if (eq(cmds[i], sc)) dup = 1;
-        if (!dup && !strncmp(sc, t, n)) return sc;
-        free(sc);
-    }
+    const char *const *list = comp_mode == 2 ? drvs : cmds;
+    size_t lim = comp_mode == 2 ? 3 : 4, n = strlen(t);
+    while (idx < lim) { const char *s = list[idx++]; if (!strncmp(s, t, n)) return strdup(s); }
     return NULL;
 }
 static char **complete(const char *t, int start, int end) {
     (void)end;
-    if (start == 0 && t[0] == '/') {
-        free_skills(&comp_sk);
-        comp_sk = load_skills();
-        comp_mode = 1, rl_attempted_completion_over = 1;
-        return rl_completion_matches(t, comp_gen);
-    }
-    if (!strncmp(rl_line_buffer, "/switch ", 8) && start == 8) {
-        comp_mode = 2, rl_attempted_completion_over = 1;
-        return rl_completion_matches(t, comp_gen);
-    }
-    return NULL;
+    if (start == 0 && t[0] == '/') comp_mode = 1;
+    else if (!strncmp(rl_line_buffer, "/switch ", 8) && start == 8) comp_mode = 2;
+    else return NULL;
+    rl_attempted_completion_over = 1;
+    return rl_completion_matches(t, comp_gen);
 }
 
 static int dispatch(char *l) {
-    while (*l == ' ' || *l == '\t') l++;
-    size_t n = strlen(l);
-    while (n && (l[n - 1] == ' ' || l[n - 1] == '\t' || l[n - 1] == '\r')) l[--n] = 0;
-    if (!*l) return 0;
     if (eq(l, "/quit")) return 1;
     if (!strncmp(l, "/handoff", 8) && (!l[8] || l[8] == ' ')) {
         char *rest = l + 8 + strspn(l + 8, " \t");
         close_child();
         if (*rest) turn(rest);
-        else note("next message opens a new context window");
+        else note("next message opens a new window");
     } else if (!strncmp(l, "/switch", 7) && (!l[7] || l[7] == ' ')) {
         char *d = strtok(l + 7, " \t"), *m = strtok(NULL, " \t");
         const Driver *nd = find_driver(d);
@@ -1257,12 +1171,9 @@ static int dispatch(char *l) {
         drv = nd, model = m ? utf8_clean(m) : NULL;
         note("switched to %s%s%s", drv->name, model ? " " : "", model ? model : "");
     } else if (eq(l, "/status")) status();
-    else if (l[0] == '/') {
-        char *m = expand_skill(l);
-        if (m) { turn(m); free(m); }
-        else note("unknown command: %.*s (commands: /handoff [prompt], /switch <driver> [model], /status, /quit, or /<skill>)",
-                  (int)strcspn(l, " \t"), l);
-    } else turn(l);
+    else if (l[0] == '/')
+        note("unknown command: %.*s (/handoff, /switch, /status, /quit)", (int)strcspn(l, " \t"), l);
+    else turn(l);
     return 0;
 }
 
@@ -1336,40 +1247,19 @@ int main(int argc, char **argv) {
     }
     if (prompt) {
         one_shot = 1;
-        char *m = prompt[0] == '/' ? expand_skill(prompt) : NULL;
-        int r = turn(m ? m : prompt);
-        free(m);
+        int r = turn(prompt);
         if (isatty(0)) write_history(hist_path);
         close_child();
+        free(steer_rd.b);
         return r;
     }
-    if (isatty(0)) {
-        char pbuf[160];
-        for (;;) {
-            intr = intr_seen = 0;
-            make_prompt(pbuf, sizeof pbuf);
-            char *l = readline(pbuf);
-            if (!l) {
-                if (intr) { intr = intr_seen = 0; fputc('\n', stderr); continue; }
-                fputc('\n', stderr);
-                break;
-            }
-            if (*l) add_history(l);
-            int quit = dispatch(l);
-            free(l);
-            if (quit) break;
-        }
-        write_history(hist_path);
-    } else {
-        Rd in = {.fd = 0};
-        char *l;
-        for (;;) {
-            int r = rd_line(&in, &l);
-            if (r < 0) { intr = intr_seen = 0; fputc('\n', stderr); continue; }
-            if (r == 0 || dispatch(l)) break;
-        }
-        free(in.b);
+    for (char *l; (l = read_line(0)); ) {
+        int quit = dispatch(l);
+        free(l);
+        if (quit) break;
     }
+    if (isatty(0)) write_history(hist_path);
     close_child();
+    free(steer_rd.b);
     return 0;
 }
