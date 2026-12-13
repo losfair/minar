@@ -36,14 +36,14 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
     minar call <tool>                  # payload on stdin (e.g. heredoc <<'EOF')
     minar --source | --version
 
-- `--driver openai`: native OpenAI-compatible Chat Completions with reasoning (`reasoning_content` / `reasoning` / `reasoning_details`) + `Bash` tool via `curl` SSE (no extra link deps). Uses `--model`, `OPENAI_BASE_URL` (default `https://api.openai.com/v1`), optional `OPENAI_API_KEY`, and optional `OPENAI_REASONING_EFFORT`.
+- `--driver openai`: native OpenAI-compatible Chat Completions with reasoning (`reasoning_content` / `reasoning` / `reasoning_details`) + `Bash` tool via `curl` SSE (no extra link deps). Uses `--model`, `OPENAI_BASE_URL` (default `https://api.openai.com/v1`), optional `OPENAI_API_KEY`, and optional `OPENAI_REASONING_EFFORT`. A Bash command still running after `MINAR_BASH_TIMEOUT` seconds (default 120, range 1–86400) is moved to the background (not killed) and its pid and log path are returned to the model.
 - `--resume [ID]`: with `ID`, resume that session in a fresh context window; without `ID`, list saved sessions (`id<TAB>title<TAB>cwd`, newest first).
 - `--source`: print the embedded comment-stripped, whitespace-compacted `minar.c`
   so the agent can inspect its own runtime on demand via `Bash` (0 context cost otherwise).
 - No `--model`: each agent's default model.
 - `--handoff-at`: below 1 it is a fraction of the window the agent reports
-  (200000 at turn end if it reports none; 1000000 mid-turn before the first
-  window is reported); 1 or more is an absolute token count. When context
+  (200000 if it reports none; the openai driver never reports one); 1 or more
+  is an absolute token count. When context
   reaches it (at turn end **or mid-turn** during long multi-step turns), minar
   cancels cleanly and opens a fresh context window to continue seamlessly.
 - `call`: generic host-tool RPC client invoked by the agent via `Bash` to call

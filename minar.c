@@ -192,7 +192,7 @@ enum { EV_NONE, EV_DONE, EV_NEED_HUMAN };
 static const Driver *drv;
 static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
-static int last_exit, turn_tools, turn_posted, host_fd = -1, lock_fd = -1, turn_ev, want_handoff, oa_resend;
+static int last_exit, turn_tools, turn_posted, host_fd = -1, lock_fd = -1, turn_ev, want_handoff;
 static int title_manual, title_changes, title_turn, user_turns;
 static char *sess_id, *sess_path, *sess_title, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
 static json_t *oa_msgs;
@@ -352,7 +352,7 @@ static char *opening(const char *msg) {
 
 /* ---------- 3. child process, signals, I/O multiplexer ---------- */
 
-static void wait_term(int s) { (void)s; signal(SIGTERM, SIG_IGN); kill(0, SIGTERM); }
+static void wait_term(int s) { signal(s, SIG_IGN); kill(0, s); }
 
 static int spawn(const char **argv, int out_fd) {
     int a[2], b[2];
@@ -365,6 +365,7 @@ static int spawn(const char **argv, int out_fd) {
     }
     pid_t p = fork();
     if (p == 0) {
+        sock_path[0] = 0;    /* child must never unlink parent's host socket */
         setsid();            /* own session & pgid, detached from /dev/tty */
         dup2(a[0], 0);
         close(a[0]), close(a[1]), close(b[0]);
@@ -374,7 +375,7 @@ static int spawn(const char **argv, int out_fd) {
             if (g < 0) _exit(127);
             if (g > 0) {
                 int st = 0;
-                signal(SIGTERM, wait_term);
+                signal(SIGTERM, wait_term), signal(SIGHUP, wait_term), signal(SIGINT, wait_term);
                 for (int fd = 0; fd < FD_SETSIZE; fd++) if (fd != b[1]) close(fd);
                 while (waitpid(g, &st, 0) < 0 && errno == EINTR) ;
                 _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
@@ -431,7 +432,6 @@ static int reap_sub(void) {
 /* Close the resident child; the next turn starts a new context window. */
 static void close_child(void) {
     if (!need_opening) need_opening = 2;
-    oa_resend = 0;
     if (oa_msgs) { json_decref(oa_msgs); oa_msgs = NULL; }
     base_in += win_in, base_cached += win_cached, base_out += win_out;
     win_in = win_cached = win_out = 0;
@@ -446,7 +446,7 @@ static void close_child(void) {
 static void on_sigint(int s) { (void)s; intr++; }
 static void on_term(int s) {
     pid_t p = (pid_t)ch_pgid;
-    if (p > 0) { if (kill(-p, SIGTERM) < 0) kill(p, SIGTERM); }
+    if (p > 0) kill(-p, SIGTERM);
     if (sock_path[0]) unlink(sock_path);
     signal(s, SIG_DFL);
     raise(s);
@@ -462,7 +462,7 @@ static void handle_intr(void) {
     } else if (ch.pid) {
         int sig = intr_seen >= 3 ? SIGKILL : SIGTERM;
         note("%s -> %d", sig == SIGKILL ? "SIGKILL" : "SIGTERM", (int)ch.pid);
-        if (kill(-ch.pid, sig) < 0) kill(ch.pid, sig);
+        kill(-ch.pid, sig);
     }
 }
 
@@ -880,7 +880,7 @@ static int write_all(int fd, const char *s, size_t n) {
     while (n) {
         if (intr) {
             intr = 0, intr_seen++;
-            if (ch.pid) { if (kill(-ch.pid, SIGTERM) < 0) kill(ch.pid, SIGTERM); }
+            if (ch.pid) kill(-ch.pid, SIGTERM);
             return -1;
         }
         ssize_t k = write(fd, s, n);
@@ -1271,8 +1271,8 @@ static char *oa_exec_bash(const char *cmd) {
         close(ch.rd.fd), ch.rd.fd = -1;
         ch.pid = 0, ch_pgid = 0;
         note("backgrounded pid %d (%s%s)", (int)bpid, bg == 2 ? "timeout, " : "", lpath);
-        if (bg == 1) buf_fmt(&out, "[moved to background on user steer; pid %d, log: %s]\n", (int)bpid, lpath);
-        else buf_fmt(&out, "[moved to background after %ds timeout; pid %d, log: %s]\n", to, (int)bpid, lpath);
+        if (bg == 1) buf_fmt(&out, "[moved to background on user steer; pid %d, log: %s (stop: kill -- -%d)]\n", (int)bpid, lpath, (int)bpid);
+        else buf_fmt(&out, "[moved to background after %ds timeout; pid %d, log: %s (stop: kill -- -%d)]\n", to, (int)bpid, lpath, (int)bpid);
     }
     int ex = bg ? 0 : reap_sub();
     off_t sz = lseek(lfd, 0, SEEK_END), pos = 0;
@@ -1309,6 +1309,10 @@ static int oa_turn(const char *full) {
     if (full) json_array_append_new(oa_msgs, json_pack("{s:s,s:s}", "role", "user", "content", full));
     int rc = 1;
     for (;;) {
+        if (ch.steer_q.n) {
+            json_array_append_new(oa_msgs, json_pack("{s:s,s:s}", "role", "user", "content", ch.steer_q.p));
+            ch.steer_q.n = 0;
+        }
         json_t *req = json_pack("{s:s,s:O,s:b,s:{s:b},s:[{s:s,s:{s:s,s:s,s:{s:s,s:{s:{s:s}},s:[s]}}}]}",
                                 "model", model, "messages", oa_msgs, "stream", 1,
                                 "stream_options", "include_usage", 1,
@@ -1321,9 +1325,10 @@ static int oa_turn(const char *full) {
         json_decref(req);
         if (!body) { rc = 2; break; }
 
-        const char *av[16];
+        const char *av[20];
         int na = 0;
         av[na++] = "curl"; av[na++] = "-sS"; av[na++] = "-N";
+        av[na++] = "--speed-limit"; av[na++] = "1"; av[na++] = "--speed-time"; av[na++] = "600";
         av[na++] = "-w"; av[na++] = "\n__MINAR_HTTP__%{http_code}\n";
         av[na++] = url.p;
         av[na++] = "-H"; av[na++] = "Content-Type: application/json";
@@ -1426,11 +1431,9 @@ static int oa_turn(const char *full) {
                 note("openai error (HTTP %d): %s", http_code, em ? em : sse_err ? sse_err : errb.n ? errb.p : "request failed");
                 json_decref(ej);
             }
-            oa_resend = (http_code == 429 || http_code >= 500 || (http_code == 0 && ex != 127));
-            rc = 2;
+            rc = http_code == 429 || http_code >= 500 || (ex && ex != 127) ? 3 : 2;   /* 3: transient, resend same window */
         } else if (!intr_seen && !intr) {
             json_t *am = json_pack("{s:s}", "role", "assistant");
-            json_object_set_new(am, "content", cb.n ? json_string(cb.p) : (ntc ? json_null() : json_string("")));
             if (rcb.n) json_object_set_new(am, rkey, json_string(rcb.p));
             if (json_array_size(rd_arr)) {
                 if (rdt.n) json_object_set_new(json_array_get(rd_arr, json_array_size(rd_arr) - 1), "text", json_string(rdt.p));
@@ -1447,6 +1450,7 @@ static int oa_turn(const char *full) {
                 if ((has_tc = json_array_size(ta) > 0)) json_object_set_new(am, "tool_calls", ta);
                 else json_decref(ta);
             }
+            json_object_set_new(am, "content", cb.n ? json_string(cb.p) : has_tc ? json_null() : json_string(""));
             json_array_append_new(oa_msgs, am);
         }
         free(cb.p), free(rcb.p), free(errb.p), free(rdt.p), free(sse_err), json_decref(rd_arr);
@@ -1472,11 +1476,7 @@ static int oa_turn(const char *full) {
         }
         for (int i = 0; i < ntc; i++) free(tcs[i].id.p), free(tcs[i].name.p), free(tcs[i].args.p);
         if (intr_seen || intr) break;
-        if (ch.steer_q.n) {
-            json_array_append_new(oa_msgs, json_pack("{s:s,s:s}", "role", "user", "content", ch.steer_q.p));
-            ch.steer_q.n = 0;
-            continue;
-        }
+        if (ch.steer_q.n) continue;
         if (!has_tc) break;
         long long mlim = limit();
         if (turn_ev != EV_DONE && turn_tools > 0 && ctx >= mlim) {
@@ -1518,16 +1518,15 @@ static char *cont_body(const char *head, const char *cmsg) {
 
 static int turn(const char *msg) {
     char *cmsg = utf8_clean(msg), *next = NULL;
-    int rc = 1, r = 2, logged = 0, backoff = 0, nudges = 0, total_nudges = 0;
+    int rc = 1, r = 2, logged = 0, backoff = 0, nudges = 0, total_nudges = 0, resend = 0;
     steered = turn_posted = 0;
     for (int attempt = 0;; attempt++) {
         json_t *j;
         r = 0;
-        if (attempt == 0) intr = 0, oa_resend = 0;
+        if (attempt == 0) intr = 0;
         if (!(mid_ho && turn_ev == EV_NEED_HUMAN)) turn_ev = EV_NONE;
         intr_seen = mid_ho = last_exit = steer_eof = turn_tools = 0;
         want_handoff = 0;
-        if (!ch.pid) while (waitpid(-1, NULL, WNOHANG) > 0) ;
         int fresh = 0;
         if (drv == OPENAI) {
             if (!oa_msgs) { ctx = 0; oa_msgs = json_array(); fresh = 1; }
@@ -1542,8 +1541,6 @@ static int turn(const char *msg) {
             fresh = 1;
         }
         if (fresh) logj(json_pack("{s:s,s:I,s:s,s:s?,s:s}", "t", "meta", "ts", now(), "driver", drv->name, "model", model, "cwd", ccwd));
-        int resend = drv == OPENAI && oa_resend;
-        oa_resend = 0;
         char *full = NULL;
         if (!resend) {
             char *body = next;
@@ -1561,7 +1558,7 @@ static int turn(const char *msg) {
             free(body);
         }
         text.n = 0;
-        ch.steer_q.n = 0;
+        if (!resend) ch.steer_q.n = 0;
         if (can_steer) steer_rd.len = steer_rd.off = steer_rd.scan = 0;
         need_opening = 0;
         host_drain();
@@ -1569,6 +1566,7 @@ static int turn(const char *msg) {
         if (drv == OPENAI) {
             r = oa_turn(full);
             free(full);
+            if ((resend = r == 3)) r = 2;
         } else {
             drv->send(full);
             free(full);
@@ -1631,12 +1629,13 @@ static int turn(const char *msg) {
             note("no host call (done/need_human); nudging (%d/2)", nudges);
             continue;
         }
-        if (!oa_resend) close_child();
+        if (resend && !turn_tools && backoff >= 8) resend = 0;
+        if (!resend) close_child();
 retry_check:
         free(next), next = NULL;
-        if (intr_seen || intr) { oa_resend = 0; rc = 130; break; }
-        if (last_exit == 127) { oa_resend = 0; rc = 1; break; }
-        if (logged && !oa_resend)
+        if (intr_seen || intr) { rc = 130; break; }
+        if (last_exit == 127) { rc = 1; break; }
+        if (logged && !resend)
             next = cont_body("[minar] Previous attempt failed. Read the transcript tail and finish without repeating done work", cmsg);
         if (turn_tools > 0) backoff = 0;             /* completed tool call resets retry count & backoff */
         int base = backoff < 11 ? (1 << backoff) : 1800;
@@ -1644,9 +1643,9 @@ retry_check:
             ? base - (int)(((unsigned)now() * 2654435761u ^ (unsigned)getpid() ^ (unsigned)attempt) % (unsigned)(base / 4 + 1))
             : base;
         backoff++;
-        note("retrying in %ds (attempt %d, %s; Ctrl-C to stop)", delay, backoff, oa_resend ? "same window" : "handoff");
+        note("retrying in %ds (attempt %d, %s; Ctrl-C to stop)", delay, backoff, resend ? "same window" : "handoff");
         struct timespec dl = mono_after(delay);
-        if (pselect_intr(0, 0, &dl) < 0) { oa_resend = 0; note("retry cancelled"); rc = 130; break; }
+        if (pselect_intr(0, 0, &dl) < 0) { note("retry cancelled"); rc = 130; break; }
     }
     free(next), free(cmsg);
     return rc;

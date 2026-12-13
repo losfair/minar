@@ -2023,7 +2023,7 @@ class T(unittest.TestCase):
                 self.assertIn('[minar] backgrounded pid ', out5)
                 tmsgs = [m['content'] for m in reqs[1][1]['messages'] if m['role'] == 'tool']
                 self.assertTrue(tmsgs and '[moved to background on user steer;' in tmsgs[0] and 'started' in tmsgs[0], tmsgs)
-                m_bg = re.search(r'pid (\d+), log: ([^\]]+)', tmsgs[0])
+                m_bg = re.search(r'pid (\d+), log: ([^ \]]+)', tmsgs[0])
                 self.assertIsNotNone(m_bg, tmsgs[0])
                 bg_pid, bg_log = int(m_bg.group(1)), m_bg.group(2)
                 # Direct SIGTERM to the reported bg_pid must terminate the backgrounded process group
@@ -2068,6 +2068,21 @@ class T(unittest.TestCase):
                 if k == 'retry503' and n == 2:
                     self.send_response(503); self.end_headers()
                     self.wfile.write(b'{"error":{"message":"upstream overloaded"}}')
+                    return
+                if k == 'mid_drop' and n == 2:
+                    # Truncated body with Content-Length > sent bytes forces curl non-zero exit after HTTP 200
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.send_header('Content-Length', '99999')
+                    self.end_headers()
+                    self.wfile.write(b'data: {"choices":[{"delta":{"content":"half"}}]}\n\n')
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if k == 'steer_503' and n == 1:
+                    time.sleep(0.6)
+                    self.send_response(503); self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"transient 503"}}')
                     return
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
@@ -2170,7 +2185,35 @@ class T(unittest.TestCase):
                         ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'bt1', 'type': 'function',
                             'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
                     elif n == 2:
+                        # N1 regression: kill -HUP <bg_pid> must terminate command AND keep MINAR_SOCK alive
+                        t1 = [m['content'] for m in body['messages'] if m['role'] == 'tool'][0]
+                        import re as _re
+                        bp = _re.search(r'pid (\d+)', t1).group(1)
+                        cmd = f'kill -HUP {bp}; sleep 0.2; "{MINAR}" call status >/dev/null && {done_cmd}'
                         ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'bt2', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
+                    else:
+                        ev({'choices': [{'delta': {'content': 'end'}}]})
+                    ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                elif k == 'mid_drop':
+                    if n == 1:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'md1', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': '{"command":"echo before-drop"}'}}]}}]})
+                        ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                    elif n == 2:
+                        # N3 regression: HTTP 200 with Content-Length mismatch -> curl exits non-0 mid-stream
+                        # Handled before send_response(200) below; unreachable here
+                        pass
+                    elif n == 3:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'md2', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': done_cmd})}}]}}]})
+                        ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                    else:
+                        ev({'choices': [{'delta': {'content': 'end'}}]})
+                        ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                elif k == 'steer_503':
+                    if n == 2:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 's5', 'type': 'function',
                             'function': {'name': 'Bash', 'arguments': json.dumps({'command': done_cmd})}}]}}]})
                     else:
                         ev({'choices': [{'delta': {'content': 'end'}}]})
@@ -2219,6 +2262,10 @@ class T(unittest.TestCase):
                                  [{'type': 'reasoning.text', 'text': 'part1 part2', 'signature': 'sig-abc', 'index': 0}])
                 touts = [m['content'].strip() for m in reqs[1]['messages'] if m['role'] == 'tool']
                 self.assertEqual(touts, ['p0-out', 'p1-out'])
+                # P3-C: args-only malformed tool_calls without content must set content="" (not null)
+                asst2 = [m for m in reqs[2]['messages'] if m['role'] == 'assistant'][1]
+                self.assertEqual(asst2['content'], '')
+                self.assertNotIn('tool_calls', asst2)
             finally: b.close()
 
             # 4. P2-6 + S1: default --handoff-at 0.75 triggers mid-turn handoff at 150k on openai
@@ -2334,12 +2381,11 @@ class T(unittest.TestCase):
                 tout = [m['content'] for m in reqs[1]['messages'] if m['role'] == 'tool'][0]
                 self.assertIn('[moved to background after 1s timeout;', tout)
                 self.assertIn('before-timeout', tout)
-                m_bg = re.search(r'pid (\d+), log: ([^\]]+)', tout)
+                m_bg = re.search(r'pid (\d+), log: ([^ \]]+)', tout)
                 self.assertIsNotNone(m_bg, tout)
+                self.assertIn('kill -- -', tout)
                 bg_pid, bg_log = int(m_bg.group(1)), m_bg.group(2)
-                # Process was detached alive, and SIGTERM to bg_pid terminates its group
-                os.kill(bg_pid, 0)
-                os.kill(bg_pid, signal.SIGTERM)
+                # N1 verified: kill -HUP inside req #2 already terminated bg_pid without removing MINAR_SOCK
                 end_t = time.time() + 3.0
                 while time.time() < end_t:
                     try: os.kill(bg_pid, 0)
@@ -2353,6 +2399,59 @@ class T(unittest.TestCase):
                     try: os.unlink(bg_log)
                     except OSError: pass
                 b.close()
+
+            # 10. N3: mid-stream disconnect (HTTP 200, curl non-zero) retries in same window
+            reqs.clear(); mode.update(kind='mid_drop', n=0)
+            b = Box(OPENAI_BASE_URL=base)
+            try:
+                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'drop')
+                assert_clean(r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('same window', r.stderr)
+                self.assertEqual([m['role'] for m in reqs[2]['messages']], ['system', 'user', 'assistant', 'tool'])
+                self.assertIn('before-drop', reqs[2]['messages'][3]['content'])
+            finally: b.close()
+
+            # 11. N2: steer queued during a failing 503 request is delivered on same-window resend
+            reqs.clear(); mode.update(kind='steer_503', n=0)
+            b = Box(OPENAI_BASE_URL=base)
+            try:
+                master, slave = pty.openpty()
+                proc = subprocess.Popen([MINAR, '--driver', 'openai', '--model', 'm'],
+                                        stdin=slave, stdout=slave, stderr=slave, env=dict(b.env, TERM='xterm'),
+                                        cwd=b.cwd, close_fds=True)
+                os.close(slave)
+                buf = bytearray()
+                def drain2(wait_for=None, timeout=6.0, since=0):
+                    end = time.time() + timeout
+                    while time.time() < end:
+                        rr, _, _ = select.select([master], [], [], 0.05)
+                        if rr:
+                            try:
+                                c = os.read(master, 4096)
+                                if not c: break
+                                buf.extend(c)
+                            except OSError: break
+                        if wait_for and wait_for in buf[since:]: return True
+                    return wait_for is None or wait_for in buf[since:]
+                try:
+                    self.assertTrue(drain2(b'[openai]'))
+                    time.sleep(0.1); drain2(timeout=0.05)
+                    os.write(master, b'initial\r')
+                    time.sleep(0.15)
+                    os.write(master, b'keep-this-steer\r')
+                    self.assertTrue(drain2(b'done: fin'), buf.decode('utf-8', 'replace'))
+                    self.assertTrue(drain2('❯'.encode('utf-8'), since=buf.rfind(b'done: fin')), buf.decode('utf-8', 'replace'))
+                    os.write(master, b'/quit\r')
+                    drain2(timeout=3.0)
+                    proc.wait(timeout=10)
+                finally:
+                    os.close(master)
+                    if proc.poll() is None: proc.kill(); proc.wait()
+                self.assertEqual(proc.returncode, 0, buf.decode('utf-8', 'replace'))
+                um = [m['content'] for m in reqs[1]['messages'] if m['role'] == 'user']
+                self.assertIn('keep-this-steer', um, reqs[1]['messages'])
+            finally: b.close()
         finally:
             srv.shutdown(); srv.server_close()
 
