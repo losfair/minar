@@ -1316,7 +1316,7 @@ static int turn(const char *msg) {
             r = drv->line(j);
             json_decref(j);
             long long mlim = (win || handoff_at >= 1.0) ? limit() : (long long)(1000000 * handoff_at);
-            if (!r && !mid_ho && !intr_seen && turn_ev != EV_DONE && ctx >= mlim) {
+            if (!r && !mid_ho && !intr_seen && turn_ev != EV_DONE && turn_tools > 0 && ctx >= mlim) {
                 mid_ho = 1;
                 note("ctx %lld >= %lld mid-turn; rotating window", ctx, mlim);
                 drv->cancel();

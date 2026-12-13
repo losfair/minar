@@ -173,9 +173,10 @@ def claude():
                  'usage': {'input_tokens': 10, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0, 'output_tokens': 5},
                  'modelUsage': {'claude-x': {'contextWindow': WIN}}}); continue
         if 'MID_HO' in t and starts_count() == 1:
-            use({'type': 'tool_use', 'id': 'mh1', 'name': 'Bash', 'input': {'command': 'echo step1'}})
+            out({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'mh1', 'name': 'Bash', 'input': {'command': 'echo step1'}}],
+                 'usage': {'input_tokens': 100, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0}}})
             res('mh1', 'step1-ok')
-            delta('working...')
+            use({'type': 'text', 'text': 'working...'})
             c = inp()
             assert c.get('type') == 'control_request' and c['request'].get('subtype') == 'interrupt', c
             out({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': c['request_id']}})
