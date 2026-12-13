@@ -1231,7 +1231,8 @@ static void oa_steer(const char *t) {
 static void oa_cancel(void) { if (ch.pid) kill(-ch.pid, SIGTERM); }
 
 static char *oa_exec_bash(const char *cmd) {
-    const char *av[] = {"bash", "-c", cmd, NULL};
+    const char *sh = !access("/bin/bash", X_OK) ? "/bin/bash" : !access("/usr/bin/bash", X_OK) ? "/usr/bin/bash" : "/bin/sh";
+    const char *av[] = {sh, "-c", cmd, NULL};
     if (spawn(av, 1)) return strdup("minar: failed to exec bash");
     close(ch.in), ch.in = -1;
     Buf out = {0};
