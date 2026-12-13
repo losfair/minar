@@ -8,14 +8,14 @@ points at that transcript.
 
 ## Build
 
-Needs a C11 compiler and jansson (`apt install libjansson-dev`).
+Needs a C11 compiler, jansson, and libedit (`apt install libjansson-dev libedit-dev`; macOS ships libedit).
 
     make                # embeds comment-stripped, compacted minar.c for `minar --source`
     make test           # mock tests, plain and ASan/UBSan builds
 
 You can also compile `minar.c` directly without `make`:
 
-    cc -std=c11 -O2 -o minar minar.c -ljansson
+    cc -std=c11 -O2 -o minar minar.c -ljansson -ledit
 
 The agent CLIs are found on `PATH`. Your environment is passed through untouched
 (subscription logins, API keys, OpenRouter, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`...);
@@ -34,11 +34,14 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 - `--handoff-at`: below 1 it is a fraction of the window the agent reports
   (200000 if it reports none); 1 or more is an absolute token count. When the
   last turn's context reaches it, the next message opens a new window.
-- `-p PROMPT`: one turn, then exit. Without it, a REPL:
+- `-p PROMPT`: one turn, then exit. Without it, an interactive REPL (BSD `libedit`
+  line editing, UTF-8/CJK backspace, persistent `~/.minar/history`, Tab completion,
+  and inline ANSI status prompt preserving native terminal scrollback):
   - `/handoff [prompt]` — next message (or the prompt given) opens a new context window
   - `/switch <driver> [model]` — same, on another agent
   - `/status` — session, transcript, driver, ctx and limits
   - `/quit` (or Ctrl-D)
+  - Any other `/...` input is rejected instead of forwarded to the agent.
 - Ctrl-C in a turn sends the agent's own cancel and keeps the process;
   a second Ctrl-C sends it SIGTERM.
 
@@ -47,6 +50,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
     ~/.minar/digest.md               global memory, injected into each new window (8 KB hint, cut at 16 KB)
     ~/.minar/projects/<name>.md      per-project notes, only listed by name (hint over 24 KB)
     ~/.minar/sessions/<id>.jsonl     transcript: {"t":"meta|user|tool|assistant", ...}
+    ~/.minar/history                 interactive REPL line history (libedit)
 
 minar never writes the memory files; the agent maintains them with `Bash`.
 A new window (handoff, `/switch`, `--resume`) gets no summary, only a pointer to

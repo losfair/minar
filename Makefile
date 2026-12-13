@@ -50,10 +50,10 @@ minar_source.inc: minar.c
 	@python3 -c "$$EMBED_PY"
 
 minar: minar.c minar_source.inc
-	$(CC) $(CFLAGS) -DMINAR_HAS_SOURCE -o $@ minar.c -ljansson
+	$(CC) $(CFLAGS) -DMINAR_HAS_SOURCE -o $@ minar.c -ljansson -ledit
 
 minar-asan: minar.c minar_source.inc
-	$(CC) $(ASAN_CFLAGS) -DMINAR_HAS_SOURCE -o $@ minar.c -ljansson
+	$(CC) $(ASAN_CFLAGS) -DMINAR_HAS_SOURCE -o $@ minar.c -ljansson -ledit
 
 test: minar minar-asan
 	python3 test.py ./minar

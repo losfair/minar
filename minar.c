@@ -1,10 +1,12 @@
 /* minar: a minimal agent runtime driving claude / codex / agy as one resident
- * child per context window. C11 + POSIX + jansson.
- * cc -std=c11 -O2 -Wall -Wextra -o minar minar.c -ljansson */
+ * child per context window. C11 + POSIX + jansson + libedit.
+ * cc -std=c11 -O2 -Wall -Wextra -o minar minar.c -ljansson -ledit */
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
+#include <editline/readline.h>
 #include <errno.h>
 #include <jansson.h>
+#include <locale.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -109,7 +111,7 @@ static const Driver drivers[3];
 static const Driver *drv;
 static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
-static char *sess_id, *sess_path, *digest_path, *proj_dir, cwd[4096], self_bin[4096];
+static char *sess_id, *sess_path, *digest_path, *proj_dir, *hist_path, cwd[4096], self_bin[4096];
 #ifdef MINAR_HAS_SOURCE
 static const unsigned char minar_src[] = {
 #include "minar_source.inc"
@@ -119,7 +121,7 @@ static struct { pid_t pid; int in; Rd rd; long id, turn_req; char *thread, *turn
 static long long ctx, win;
 static int need_opening;          /* 1: fresh session, 2: new context window */
 static volatile sig_atomic_t intr;
-static int intr_seen, in_turn, cancelled, streamed, last_nl = 1;
+static int intr_seen, in_turn, cancelled, streamed, last_nl = 1, ansi, waiting_dot;
 static Buf text;                  /* assistant text of the current turn */
 static struct { char *id, *name, *in; } slot[SLOTS];
 
@@ -140,8 +142,21 @@ static const char *jps(json_t *j, const char *p) { return json_string_value(jp(j
 static long long jint(json_t *j, const char *p) { return json_integer_value(jp(j, p)); }
 static json_int_t now(void) { return (json_int_t)time(NULL); }
 
+static void clear_wait(void) {
+    if (waiting_dot) { fputs("\r\033[K", stderr); fflush(stderr); waiting_dot = 0; }
+}
+static void note(const char *fmt, ...) {
+    va_list ap;
+    clear_wait();
+    if (ansi) fputs("\033[2m", stderr);
+    fputs("[minar] ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputs(ansi ? "\033[0m\n" : "\n", stderr);
+}
 static void say(const char *s) {
-    if (s && *s) { fputs(s, stdout); fflush(stdout); last_nl = s[strlen(s) - 1] == '\n'; }
+    if (s && *s) { clear_wait(); fputs(s, stdout); fflush(stdout); last_nl = s[strlen(s) - 1] == '\n'; }
 }
 static void add_text(const char *s) {
     if (s) { buf_add(&text, s, strlen(s)); if (!streamed) say(s); }
@@ -166,9 +181,11 @@ static void logj(json_t *o) {
 static void log_tool(const char *name, const char *in, const char *out) {
     char *o = clip(out ? out : "");
     if (!in) in = "";
+    clear_wait();
     if (!last_nl) { putchar('\n'); last_nl = 1; }
     int n = strcspn(in, "\n");
-    fprintf(stderr, "· %s: %.*s\n", name, n > 120 ? 120 : n, in);
+    if (ansi) fprintf(stderr, "\033[2;36m·\033[0m \033[1;36m%s\033[0m \033[2m%.*s\033[0m\n", name, n > 120 ? 120 : n, in);
+    else fprintf(stderr, "· %s: %.*s\n", name, n > 120 ? 120 : n, in);
     logj(json_pack("{s:s,s:I,s:s,s:s,s:s}", "t", "tool", "ts", now(), "name", name, "in", in, "out", o));
     free(o);
 }
@@ -311,12 +328,15 @@ static void on_sigint(int s) { (void)s; intr++; }
 /* First Ctrl-C in a turn: protocol cancel. Any further one: SIGTERM. */
 static void handle_intr(void) {
     while (intr_seen < intr) {
+        clear_wait();
         if (++intr_seen == 1 && in_turn) {
-            fputs("\n[minar] interrupting (Ctrl-C again sends SIGTERM)\n", stderr);
+            if (!last_nl) { fputc('\n', stderr); last_nl = 1; }
+            note("interrupting (Ctrl-C again sends SIGTERM)");
             cancelled = 1;
             drv->cancel();
         } else if (ch.pid) {
-            fprintf(stderr, "\n[minar] SIGTERM -> %d\n", (int)ch.pid);
+            if (!last_nl) { fputc('\n', stderr); last_nl = 1; }
+            note("SIGTERM -> %d", (int)ch.pid);
             kill(ch.pid, SIGTERM);
         }
     }
@@ -615,15 +635,17 @@ static int turn(const char *msg) {
     in_turn = last_nl = 1;
     drv->send(full);
     free(full);
+    if (ansi) { fputs("\033[2m…\033[0m", stderr); fflush(stderr); waiting_dot = 1; }
     while (!r && (j = read_msg())) { r = drv->line(j); json_decref(j); }
+    clear_wait();
     in_turn = 0;
     if (!last_nl) { putchar('\n'); fflush(stdout); last_nl = 1; }
     slot_flush();
-    if (!r) { fprintf(stderr, "[minar] %s exited\n", drv->name); close_child(); r = 2; }
+    if (!r) { note("%s exited", drv->name); close_child(); r = 2; }
     if (r == 1 || text.n)   /* no empty record for a turn that failed before saying anything */
         logj(json_pack("{s:s,s:I,s:s,s:I}", "t", "assistant", "ts", now(), "text", text.n ? text.p : "", "ctx", (json_int_t)ctx));
     if (ch.pid && ctx >= limit()) {
-        fprintf(stderr, "[minar] ctx %lld >= %lld: next message opens a new context window\n", ctx, limit());
+        note("ctx %lld >= %lld: next message opens a new context window", ctx, limit());
         close_child();
     }
     return r != 1;
@@ -656,8 +678,80 @@ static int print_source(void) {
 #endif
 }
 
+static void fmt_tok(char *b, size_t sz, long long v) {
+    if (v >= 1000000) snprintf(b, sz, "%.1fM", v / 1e6);
+    else if (v >= 1000) snprintf(b, sz, "%lldk", v / 1000);
+    else snprintf(b, sz, "%lld", v);
+}
+
+static void make_prompt(char *b, size_t sz) {
+    char c[24], w[24];
+    if (ctx > 0) {
+        fmt_tok(c, sizeof c, ctx);
+        fmt_tok(w, sizeof w, win ? win : WIN_FALLBACK);
+        snprintf(b, sz, "%c\033[2m%c[%s %s/%s]%c\033[0m%c %c\033[1;36m%c❯%c\033[0m%c ",
+                 RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, drv->name, c, w,
+                 RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE,
+                 RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE);
+    } else
+        snprintf(b, sz, "%c\033[2m%c[%s]%c\033[0m%c %c\033[1;36m%c❯%c\033[0m%c ",
+                 RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, drv->name,
+                 RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE,
+                 RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE);
+}
+
+static const char *const *comp_pool;
+static char *comp_gen(const char *t, int state) {
+    static int idx;
+    if (!state) idx = 0;
+    size_t n = strlen(t);
+    while (comp_pool[idx]) {
+        const char *s = comp_pool[idx++];
+        if (!strncmp(s, t, n)) return strdup(s);
+    }
+    return NULL;
+}
+static char **complete(const char *t, int start, int end) {
+    static const char *const cmds[] = {"/handoff", "/switch", "/status", "/quit", NULL};
+    static const char *const drvs[] = {"claude", "codex", "agy", NULL};
+    (void)end;
+    if (start == 0 && t[0] == '/') { comp_pool = cmds; rl_attempted_completion_over = 1; return rl_completion_matches(t, comp_gen); }
+    if (!strncmp(rl_line_buffer, "/switch ", 8) && start == 8) { comp_pool = drvs; rl_attempted_completion_over = 1; return rl_completion_matches(t, comp_gen); }
+    return NULL;
+}
+
+static int dispatch(char *l) {
+    if (!*l) return 0;
+    if (l[0] == '/') {
+        size_t n = strlen(l);
+        while (n && (l[n - 1] == ' ' || l[n - 1] == '\t')) l[--n] = 0;
+    }
+    if (eq(l, "/quit")) return 1;
+    if (!strncmp(l, "/handoff", 8) && (!l[8] || l[8] == ' ')) {
+        char *rest = l + 8 + strspn(l + 8, " \t");
+        close_child();
+        if (*rest) turn(rest);
+        else note("next message opens a new context window");
+    } else if (!strncmp(l, "/switch", 7) && (!l[7] || l[7] == ' ')) {
+        char *d = strtok(l + 7, " \t"), *m = strtok(NULL, " \t");
+        const Driver *nd = find_driver(d);
+        if (!nd) { fputs("usage: /switch claude|codex|agy [model]\n", stderr); return 0; }
+        close_child();
+        free(model);
+        drv = nd, model = m ? strdup(m) : NULL;
+        note("switched to %s%s%s", drv->name, m ? " " : "", m ? m : "");
+    } else if (eq(l, "/status")) status();
+    else if (l[0] == '/')
+        note("unknown command: %.*s (commands: /handoff [prompt], /switch <driver> [model], /status, /quit)",
+             (int)strcspn(l, " \t"), l);
+    else turn(l);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && eq(argv[1], "--source")) return print_source();
+    setlocale(LC_CTYPE, "");
+    ansi = isatty(2);
     ssize_t rl = readlink("/proc/self/exe", self_bin, sizeof self_bin - 1);
     if (rl > 0) self_bin[rl] = 0;
     else snprintf(self_bin, sizeof self_bin, "%s", argc > 0 && argv[0] ? argv[0] : "minar");
@@ -683,6 +777,7 @@ int main(int argc, char **argv) {
     char *root = cat(home, "/.minar"), *sdir = cat(root, "/sessions/"), id[64];
     proj_dir = cat(root, "/projects/");
     digest_path = cat(root, "/digest.md");
+    hist_path = cat(root, "/history");
     mkdir(root, 0755), mkdir(sdir, 0755), mkdir(proj_dir, 0755);
     if (resume) sess_id = strdup(resume), need_opening = 2;
     else {
@@ -707,34 +802,40 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_sigint;     /* no SA_RESTART: read() returns EINTR */
     sigaction(SIGINT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-    fprintf(stderr, "[minar] session %s (%s)\n", sess_id, drv->name);
+    note("session %s (%s)", sess_id, drv->name);
 
     if (prompt) { int r = turn(prompt); close_child(); return r; }
-    Rd in = {.fd = 0};
-    char *l;
-    for (;;) {
-        if (isatty(0)) fputs("> ", stderr);
-        int r = rd_line(&in, &l);
-        if (r < 0) { intr = intr_seen = 0; fputc('\n', stderr); continue; }
-        if (r == 0 || eq(l, "/quit")) break;
-        if (!*l) continue;
-        if (!strncmp(l, "/handoff", 8) && (!l[8] || l[8] == ' ')) {
-            char *rest = l + 8 + strspn(l + 8, " \t");
-            close_child();
-            if (*rest) turn(rest);
-            else fputs("[minar] next message opens a new context window\n", stderr);
-        } else if (!strncmp(l, "/switch", 7) && (!l[7] || l[7] == ' ')) {
-            char *d = strtok(l + 7, " \t"), *m = strtok(NULL, " \t");
-            const Driver *nd = find_driver(d);
-            if (!nd) { fputs("usage: /switch claude|codex|agy [model]\n", stderr); continue; }
-            close_child();
-            free(model);
-            drv = nd, model = m ? strdup(m) : NULL;
-            fprintf(stderr, "[minar] switched to %s%s%s\n", drv->name, m ? " " : "", m ? m : "");
-        } else if (eq(l, "/status")) status();
-        else turn(l);
+    if (isatty(0)) {
+        char pbuf[160];
+        rl_readline_name = "minar";
+        rl_outstream = stderr;
+        rl_attempted_completion_function = complete;
+        using_history();
+        read_history(hist_path);
+        for (;;) {
+            make_prompt(pbuf, sizeof pbuf);
+            char *l = readline(pbuf);
+            if (!l) {
+                if (intr) { intr = intr_seen = 0; continue; }
+                fputc('\n', stderr);
+                break;
+            }
+            if (*l) add_history(l);
+            int quit = dispatch(l);
+            free(l);
+            if (quit) break;
+        }
+        write_history(hist_path);
+    } else {
+        Rd in = {.fd = 0};
+        char *l;
+        for (;;) {
+            int r = rd_line(&in, &l);
+            if (r < 0) { intr = intr_seen = 0; fputc('\n', stderr); continue; }
+            if (r == 0 || dispatch(l)) break;
+        }
+        free(in.b);
     }
-    free(in.b);
     close_child();
     return 0;
 }

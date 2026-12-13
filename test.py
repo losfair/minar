@@ -577,6 +577,80 @@ class T(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn('--source', self.b.prompts()[0])
 
+    def test_unknown_slash_command_rejected(self):
+        r = self.b.run(stdin='/unknown\n/handof typo\n/status   \nhello\n/quit  \n')
+        assert_clean(r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('unknown command: /unknown', r.stderr)
+        self.assertIn('unknown command: /handof', r.stderr)
+        self.assertIn('handoff at', r.stdout)
+        # Only 'hello' should reach the agent
+        self.assertEqual(len(self.b.prompts()), 1)
+        self.assertTrue(self.b.prompts()[0].endswith('---\nhello'))
+
+    def test_pty_interactive_editline(self):
+        import pty, select
+        master, slave = pty.openpty()
+        env = self.b.env.copy()
+        env['TERM'] = 'xterm-256color'
+        env['LANG'] = 'C.UTF-8'
+        proc = subprocess.Popen([MINAR], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+        os.close(slave)
+        buf = bytearray()
+        def drain(wait_for=None, timeout=5.0):
+            end = time.time() + timeout
+            while time.time() < end:
+                r, _, _ = select.select([master], [], [], 0.05)
+                if r:
+                    try:
+                        chunk = os.read(master, 4096)
+                        if not chunk: break
+                        buf.extend(chunk)
+                    except OSError:
+                        break
+                if wait_for and wait_for in buf:
+                    return True
+            return wait_for is None or wait_for in buf
+        try:
+            self.assertTrue(drain(b'[claude]'), buf.decode('utf-8', 'replace'))
+            # Tab-complete /sta -> /status
+            os.write(master, b'/sta\t\r')
+            self.assertTrue(drain(b'handoff at'), buf.decode('utf-8', 'replace'))
+            # Send a prompt with CJK + backspace ('你x\x7f好')
+            os.write(master, '你x\x7f好\r'.encode('utf-8'))
+            self.assertTrue(drain(b'Hello from claude'), buf.decode('utf-8', 'replace'))
+            # Ctrl-C at idle prompt must not exit
+            time.sleep(0.15)
+            os.write(master, b'\x03')
+            time.sleep(0.15)
+            # Unknown slash command rejected locally
+            os.write(master, b'/bogus\r')
+            self.assertTrue(drain(b'unknown command: /bogus'), buf.decode('utf-8', 'replace'))
+            # Arrow-up recalls '/bogus', twice recalls '你好'
+            os.write(master, b'\x1b[A\x1b[A\r')
+            self.assertTrue(drain(b'[claude '), buf.decode('utf-8', 'replace'))
+            time.sleep(0.2)
+            os.write(master, b'/quit\r')
+            drain(timeout=3.0)
+            proc.wait(timeout=10)
+        finally:
+            os.close(master)
+            if proc.poll() is None:
+                proc.kill(); proc.wait()
+        out = buf.decode('utf-8', 'replace')
+        assert_clean(out)
+        self.assertEqual(proc.returncode, 0, out)
+        # Verify CJK backspace produced '你好' and arrow-up sent it twice
+        ps = self.b.prompts()
+        self.assertEqual(len(ps), 2, f'prompts={ps!r}\nout={out!r}')
+        self.assertTrue(ps[0].endswith('---\n你好'), ps[0])
+        self.assertEqual(ps[1], '你好')
+        # Verify history persisted to ~/.minar/history
+        hist = os.path.join(self.b.home, '.minar', 'history')
+        self.assertTrue(os.path.exists(hist))
+        with open(hist) as f:
+            self.assertIn('/status', f.read())
+
 
 if __name__ == '__main__':
     print('minar binary:', MINAR)
