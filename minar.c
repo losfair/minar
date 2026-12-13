@@ -111,7 +111,7 @@ static const Driver drivers[3];
 static const Driver *drv;
 static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
-static char *sess_id, *sess_path, *digest_path, *proj_dir, *hist_path, cwd[4096], self_bin[4096];
+static char *sess_id, *sess_path, *digest_path, *proj_dir, *skills_dir, *hist_path, cwd[4096], self_bin[4096];
 #ifdef MINAR_HAS_SOURCE
 static const unsigned char minar_src[] = {
 #include "minar_source.inc"
@@ -212,9 +212,77 @@ static char *slurp(const char *path, size_t *len) {
 
 static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
+typedef struct { char *name, *desc, *path; off_t size; } Skill;
+typedef struct { Skill *v; size_t n; } Skills;
+
+static char *trim_yaml(char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) s[--n] = 0;
+    if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') || (s[0] == '\'' && s[n - 1] == '\''))) { s[n - 1] = 0; s++; }
+    return s;
+}
+
+static void scan_skills_dir(const char *dir, Skills *out) {
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        Buf p = {0};
+        buf_fmt(&p, "%s%s/SKILL.md", dir, e->d_name);
+        struct stat st;
+        if (stat(p.p, &st) || !S_ISREG(st.st_mode)) { free(p.p); continue; }
+        char hdr[4096], *nm = NULL, *ds = NULL;
+        FILE *f = fopen(p.p, "r");
+        if (f) {
+            size_t r = fread(hdr, 1, sizeof hdr - 1, f);
+            hdr[r] = 0;
+            fclose(f);
+            if (!strncmp(hdr, "---", 3) && (hdr[3] == '\n' || hdr[3] == '\r')) {
+                char *q = strchr(hdr, '\n');
+                while (q && *(++q)) {
+                    char *nl = strchr(q, '\n');
+                    if (nl) *nl = 0;
+                    if (!strncmp(q, "---", 3) && (!q[3] || q[3] == '\r' || q[3] == ' ')) break;
+                    if (!nm && !strncmp(q, "name:", 5)) nm = strdup(trim_yaml(q + 5));
+                    else if (!ds && !strncmp(q, "description:", 12)) ds = strdup(trim_yaml(q + 12));
+                    q = nl;
+                }
+            }
+        }
+        if (!nm || !*nm) { free(nm); nm = strdup(e->d_name); }
+        int dup = 0;
+        for (size_t i = 0; i < out->n; i++) if (eq(out->v[i].name, nm)) { dup = 1; break; }
+        if (dup) { free(nm), free(ds), free(p.p); continue; }
+        out->v = realloc(out->v, (out->n + 1) * sizeof *out->v);
+        out->v[out->n++] = (Skill){nm, ds ? ds : strdup(""), p.p, st.st_size};
+    }
+    if (d) closedir(d);
+}
+
+static int cmpskill(const void *a, const void *b) {
+    return strcmp(((const Skill *)a)->name, ((const Skill *)b)->name);
+}
+
+static Skills load_skills(void) {
+    Skills s = {0};
+    char *local = cat(cwd, "/.agents/skills/");
+    scan_skills_dir(local, &s);   /* project-local overrides global on name collision */
+    scan_skills_dir(skills_dir, &s);
+    free(local);
+    if (s.n) qsort(s.v, s.n, sizeof *s.v, cmpskill);
+    return s;
+}
+
+static void free_skills(Skills *s) {
+    for (size_t i = 0; i < s->n; i++) free(s->v[i].name), free(s->v[i].desc), free(s->v[i].path);
+    free(s->v);
+    s->v = NULL, s->n = 0;
+}
+
 /* Pointer header prepended to the first user message of a context window. */
 static char *opening(const char *msg) {
-    Buf proj = {0}, mem = {0}, o = {0};
+    Buf proj = {0}, skb = {0}, mem = {0}, o = {0};
     char **names = NULL;
     size_t cnt = 0, len = 0, i;
     DIR *d = opendir(proj_dir);
@@ -253,22 +321,33 @@ static char *opening(const char *msg) {
     }
     free(dg);
 
-    const char *pl = proj.p ? proj.p : "", *ml = mem.p ? mem.p : "";
+    Skills sk = load_skills();
+    if (sk.n) {
+        buf_fmt(&skb, "Skills (read SKILL.md via Bash before using a relevant skill):\n");
+        for (i = 0; i < sk.n; i++) {
+            buf_fmt(&skb, "- %s (%s)%s%s%s\n", sk.v[i].name, sk.v[i].path,
+                    sk.v[i].desc[0] ? ": " : "", sk.v[i].desc,
+                    sk.v[i].size > PROJECT_SOFT ? " (over 24 KB, condense)" : "");
+        }
+    }
+    free_skills(&sk);
+
+    const char *pl = proj.p ? proj.p : "", *sl = skb.p ? skb.p : "", *ml = mem.p ? mem.p : "";
     if (need_opening == 1)
         buf_fmt(&o, "[minar] Session %s. Transcript: %s (JSONL, t=meta|user|tool|assistant; other sessions in ~/.minar/sessions/).\n"
                 "Use only Bash and WebSearch. Run `%s --source` to inspect this runtime. "
                 "Global rules/facts go in %s (<= 8 KB); per-project notes go in ~/.minar/projects/<name>.md (<= 24 KB, read on demand). "
-                "Update in place, never log progress; for details or past sessions, search ~/.minar/sessions/*.jsonl via Bash (tail/rg/python3).\n%s%s---\n",
-                sess_id, sess_path, self_bin, digest_path, pl, ml);
+                "Update in place, never log progress; for details or past sessions, search ~/.minar/sessions/*.jsonl via Bash (tail/rg/python3).\n%s%s%s---\n",
+                sess_id, sess_path, self_bin, digest_path, pl, sl, ml);
     else
         buf_fmt(&o, "[minar] New context window for session %s. Earlier transcript: %s (JSONL, t=meta|user|tool|assistant; other sessions in ~/.minar/sessions/).\n"
                 "Use only Bash and WebSearch. Run `%s --source` to inspect this runtime. "
                 "Global rules/facts go in %s (<= 8 KB); per-project notes go in ~/.minar/projects/<name>.md (<= 24 KB, read on demand).\n"
                 "Before acting on the message below, read back what you need from the tail of the transcript "
-                "(and check earlier user messages/decisions if the session is long) via Bash (tail/rg/python3).\n%s%s---\n",
-                sess_id, sess_path, self_bin, digest_path, pl, ml);
+                "(and check earlier user messages/decisions if the session is long) via Bash (tail/rg/python3).\n%s%s%s---\n",
+                sess_id, sess_path, self_bin, digest_path, pl, sl, ml);
     buf_add(&o, msg, strlen(msg));
-    free(proj.p), free(mem.p);
+    free(proj.p), free(skb.p), free(mem.p);
     return o.p;
 }
 
@@ -724,24 +803,76 @@ static void make_prompt(char *b, size_t sz) {
                  RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE);
 }
 
-static const char *const *comp_pool;
+static char **comp_list;
+static size_t comp_n;
+static void comp_clear(void) {
+    for (size_t i = 0; i < comp_n; i++) free(comp_list[i]);
+    free(comp_list);
+    comp_list = NULL, comp_n = 0;
+}
+static void comp_push(const char *s) {
+    for (size_t i = 0; i < comp_n; i++) if (eq(comp_list[i], s)) return;
+    comp_list = realloc(comp_list, (comp_n + 1) * sizeof *comp_list);
+    comp_list[comp_n++] = strdup(s);
+}
 static char *comp_gen(const char *t, int state) {
-    static int idx;
+    static size_t idx;
     if (!state) idx = 0;
     size_t n = strlen(t);
-    while (comp_pool[idx]) {
-        const char *s = comp_pool[idx++];
+    while (idx < comp_n) {
+        const char *s = comp_list[idx++];
         if (!strncmp(s, t, n)) return strdup(s);
     }
     return NULL;
 }
 static char **complete(const char *t, int start, int end) {
-    static const char *const cmds[] = {"/handoff", "/switch", "/status", "/quit", NULL};
-    static const char *const drvs[] = {"claude", "codex", "agy", NULL};
+    static const char *const cmds[] = {"/handoff", "/switch", "/status", "/quit"};
+    static const char *const drvs[] = {"claude", "codex", "agy"};
     (void)end;
-    if (start == 0 && t[0] == '/') { comp_pool = cmds; rl_attempted_completion_over = 1; return rl_completion_matches(t, comp_gen); }
-    if (!strncmp(rl_line_buffer, "/switch ", 8) && start == 8) { comp_pool = drvs; rl_attempted_completion_over = 1; return rl_completion_matches(t, comp_gen); }
+    if (start == 0 && t[0] == '/') {
+        comp_clear();
+        for (size_t i = 0; i < 4; i++) comp_push(cmds[i]);
+        Skills sk = load_skills();
+        for (size_t i = 0; i < sk.n; i++) {
+            char *sc = cat("/", sk.v[i].name);
+            comp_push(sc);
+            free(sc);
+        }
+        free_skills(&sk);
+        rl_attempted_completion_over = 1;
+        return rl_completion_matches(t, comp_gen);
+    }
+    if (!strncmp(rl_line_buffer, "/switch ", 8) && start == 8) {
+        comp_clear();
+        for (size_t i = 0; i < 3; i++) comp_push(drvs[i]);
+        rl_attempted_completion_over = 1;
+        return rl_completion_matches(t, comp_gen);
+    }
     return NULL;
+}
+
+static int run_skill(const char *l) {
+    size_t clen = strcspn(l + 1, " \t");
+    Skills sk = load_skills();
+    for (size_t i = 0; i < sk.n; i++) {
+        if (strlen(sk.v[i].name) == clen && !strncmp(sk.v[i].name, l + 1, clen)) {
+            size_t blen = 0;
+            char *body = slurp(sk.v[i].path, &blen);
+            const char *rest = l + 1 + clen + strspn(l + 1 + clen, " \t");
+            Buf m = {0};
+            buf_fmt(&m, "<skill name=\"%s\" path=\"%s\">\n%.*s%s</skill>\n%s",
+                    sk.v[i].name, sk.v[i].path, (int)blen, body ? body : "",
+                    blen && body && body[blen - 1] == '\n' ? "" : "\n",
+                    *rest ? rest : "Follow the skill instructions above.");
+            free(body);
+            free_skills(&sk);
+            int r = turn(m.p);
+            free(m.p);
+            return r;
+        }
+    }
+    free_skills(&sk);
+    return -1;
 }
 
 static int dispatch(char *l) {
@@ -765,10 +896,11 @@ static int dispatch(char *l) {
         drv = nd, model = m ? strdup(m) : NULL;
         note("switched to %s%s%s", drv->name, m ? " " : "", m ? m : "");
     } else if (eq(l, "/status")) status();
-    else if (l[0] == '/')
-        note("unknown command: %.*s (commands: /handoff [prompt], /switch <driver> [model], /status, /quit)",
-             (int)strcspn(l, " \t"), l);
-    else turn(l);
+    else if (l[0] == '/') {
+        if (run_skill(l) < 0)
+            note("unknown command: %.*s (commands: /handoff [prompt], /switch <driver> [model], /status, /quit, or /<skill>)",
+                 (int)strcspn(l, " \t"), l);
+    } else turn(l);
     return 0;
 }
 
@@ -800,9 +932,10 @@ int main(int argc, char **argv) {
 
     char *root = cat(home, "/.minar"), *sdir = cat(root, "/sessions/"), id[64];
     proj_dir = cat(root, "/projects/");
+    skills_dir = cat(root, "/skills/");
     digest_path = cat(root, "/digest.md");
     hist_path = cat(root, "/history");
-    mkdir(root, 0755), mkdir(sdir, 0755), mkdir(proj_dir, 0755);
+    mkdir(root, 0755), mkdir(sdir, 0755), mkdir(proj_dir, 0755), mkdir(skills_dir, 0755);
     if (resume) sess_id = strdup(resume), need_opening = 2;
     else {
         time_t t = time(NULL);
@@ -828,7 +961,12 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     note("session %s (%s)", sess_id, drv->name);
 
-    if (prompt) { int r = turn(prompt); close_child(); return r; }
+    if (prompt) {
+        int r = prompt[0] == '/' ? run_skill(prompt) : -1;
+        if (r < 0) r = turn(prompt);
+        close_child();
+        return r;
+    }
     if (isatty(0)) {
         char pbuf[160];
         rl_readline_name = "minar";

@@ -681,6 +681,89 @@ class T(unittest.TestCase):
             'tokens input 3050 cached 1800 output 68',
         ], tok_lines)
 
+    def test_skills_discovery_override_and_invoke(self):
+        # Global skills in ~/.minar/skills/ + project-local override in <cwd>/.agents/skills/
+        g_dep = os.path.join(self.b.home, '.minar', 'skills', 'deploy')
+        g_big = os.path.join(self.b.home, '.minar', 'skills', 'huge')
+        l_dep = os.path.join(self.b.cwd, '.agents', 'skills', 'deploy')
+        l_rev = os.path.join(self.b.cwd, '.agents', 'skills', 'review')
+        for d in (g_dep, g_big, l_dep, l_rev): os.makedirs(d, exist_ok=True)
+        with open(os.path.join(g_dep, 'SKILL.md'), 'w') as f:
+            f.write('---\nname: deploy\ndescription: "Global deploy"\n---\nGLOBAL_BODY\n')
+        with open(os.path.join(l_dep, 'SKILL.md'), 'w') as f:
+            f.write('---\nname: deploy\ndescription: "Local deploy override"\n---\nLOCAL_BODY\n')
+        with open(os.path.join(l_rev, 'SKILL.md'), 'w') as f:
+            f.write('---\nname: review\ndescription: Code review checklist\n---\nREVIEW_BODY\n')
+        with open(os.path.join(g_big, 'SKILL.md'), 'w') as f:
+            f.write('---\nname: huge\ndescription: Oversized\n---\n' + ('x' * 26000) + '\n')
+
+        r = self.b.run(stdin='/deploy staging\n/notaskill\n/quit\n')
+        assert_clean(r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('unknown command: /notaskill', r.stderr)
+        ps = self.b.prompts()
+        self.assertEqual(len(ps), 1)
+        p0 = ps[0]
+        # Progressive disclosure index in opening: local override wins, huge flagged, bodies NOT injected in index
+        self.assertIn('Skills (read SKILL.md via Bash', p0)
+        self.assertIn('- deploy (' + os.path.join(l_dep, 'SKILL.md') + '): Local deploy override', p0)
+        self.assertNotIn('Global deploy', p0)
+        self.assertIn('- review (' + os.path.join(l_rev, 'SKILL.md') + '): Code review checklist', p0)
+        self.assertIn('- huge (' + os.path.join(g_big, 'SKILL.md') + '): Oversized (over 24 KB, condense)', p0)
+        self.assertNotIn('REVIEW_BODY', p0)
+        # Explicit /deploy staging expands local deploy SKILL.md body + args
+        self.assertIn('<skill name="deploy" path="' + os.path.join(l_dep, 'SKILL.md') + '">', p0)
+        self.assertIn('LOCAL_BODY', p0)
+        self.assertNotIn('GLOBAL_BODY', p0)
+        self.assertTrue(p0.endswith('</skill>\nstaging'), p0[-80:])
+
+    def test_pty_skill_tab_completion(self):
+        import pty, select
+        g_dep = os.path.join(self.b.home, '.minar', 'skills', 'deploy')
+        os.makedirs(g_dep, exist_ok=True)
+        with open(os.path.join(g_dep, 'SKILL.md'), 'w') as f:
+            f.write('---\nname: deploy\ndescription: Deploy app\n---\nDEPLOY_STEP\n')
+        master, slave = pty.openpty()
+        env = self.b.env.copy()
+        env['TERM'] = 'xterm-256color'
+        env['LANG'] = 'C.UTF-8'
+        proc = subprocess.Popen([MINAR], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+        os.close(slave)
+        buf = bytearray()
+        def drain(wait_for=None, timeout=5.0):
+            end = time.time() + timeout
+            while time.time() < end:
+                r, _, _ = select.select([master], [], [], 0.05)
+                if r:
+                    try:
+                        chunk = os.read(master, 4096)
+                        if not chunk: break
+                        buf.extend(chunk)
+                    except OSError:
+                        break
+                if wait_for and wait_for in buf:
+                    return True
+            return wait_for is None or wait_for in buf
+        try:
+            self.assertTrue(drain(b'[claude]'), buf.decode('utf-8', 'replace'))
+            os.write(master, b'/dep\tprod\r')
+            self.assertTrue(drain(b'Hello from claude'), buf.decode('utf-8', 'replace'))
+            time.sleep(0.15)
+            os.write(master, b'/quit\r')
+            drain(timeout=3.0)
+            proc.wait(timeout=10)
+        finally:
+            os.close(master)
+            if proc.poll() is None:
+                proc.kill(); proc.wait()
+        out = buf.decode('utf-8', 'replace')
+        assert_clean(out)
+        self.assertEqual(proc.returncode, 0, out)
+        ps = self.b.prompts()
+        self.assertEqual(len(ps), 1)
+        self.assertIn('DEPLOY_STEP', ps[0])
+        self.assertTrue(ps[0].endswith('</skill>\nprod'), ps[0][-80:])
+
 
 if __name__ == '__main__':
     print('minar binary:', MINAR)

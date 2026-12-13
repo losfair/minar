@@ -40,6 +40,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   - `/handoff [prompt]` — next message (or the prompt given) opens a new context window
   - `/switch <driver> [model]` — same, on another agent
   - `/status` — session, transcript, driver, ctx, limits, and cumulative token usage (input/cached/output)
+  - `/<skill> [prompt]` — invoke an installed skill directly (Tab-completed)
   - `/quit` (or Ctrl-D)
   - Any other `/...` input is rejected instead of forwarded to the agent.
 - Ctrl-C in a turn sends the agent's own cancel and keeps the process;
@@ -49,6 +50,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 
     ~/.minar/digest.md               global memory, injected into each new window (8 KB hint, cut at 16 KB)
     ~/.minar/projects/<name>.md      per-project notes, only listed by name (hint over 24 KB)
+    ~/.minar/skills/<name>/SKILL.md  global Agent Skills (name+description listed on open; project-local .agents/skills/<name>/SKILL.md overrides)
     ~/.minar/sessions/<id>.jsonl     transcript: {"t":"meta|user|tool|assistant", ...}
     ~/.minar/history                 interactive REPL line history (libedit)
 
