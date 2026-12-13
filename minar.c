@@ -33,6 +33,7 @@
 #define HOST_MAX 262144    /* max bytes for one host event frame */
 #define SLOTS 32           /* claude: pending parallel tool_use */
 #define WIN_FALLBACK 200000
+#define BASH_TIMEOUT 120   /* openai Bash auto-background timeout (seconds) */
 #ifndef MINAR_VERSION
 #define MINAR_VERSION "dev"
 #endif
@@ -465,10 +466,16 @@ static void handle_intr(void) {
     }
 }
 
-/* Race-free SIGINT-aware pselect: timeout_sec < 0 waits for I/O; >= 0 sleeps. */
-static int pselect_intr(int want_child, int want_stdin, int timeout_sec) {
-    struct timespec end = {0}, now_ts, rem;
-    if (timeout_sec >= 0) { clock_gettime(CLOCK_MONOTONIC, &end); end.tv_sec += timeout_sec; }
+static struct timespec mono_after(int sec) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    t.tv_sec += sec;
+    return t;
+}
+
+/* Race-free SIGINT-aware pselect: end == NULL waits for I/O; non-NULL caps wait. */
+static int pselect_intr(int want_child, int want_stdin, const struct timespec *end) {
+    struct timespec now_ts, rem;
     sigset_t blk, old;
     sigemptyset(&blk);
     sigaddset(&blk, SIGINT);
@@ -476,20 +483,20 @@ static int pselect_intr(int want_child, int want_stdin, int timeout_sec) {
     for (;;) {
         if (intr) {
             sigprocmask(SIG_SETMASK, &old, NULL);
-            if (timeout_sec >= 0) { intr = 0; intr_seen++; return -1; }
+            if (!want_child && end) { intr = 0; intr_seen++; return -1; }
             handle_intr();
             sigprocmask(SIG_BLOCK, &blk, &old);
             continue;
         }
         struct timespec *tp = NULL;
-        if (timeout_sec >= 0) {
+        if (end && !intr_seen) {
             clock_gettime(CLOCK_MONOTONIC, &now_ts);
-            if (now_ts.tv_sec > end.tv_sec || (now_ts.tv_sec == end.tv_sec && now_ts.tv_nsec >= end.tv_nsec)) {
+            if (now_ts.tv_sec > end->tv_sec || (now_ts.tv_sec == end->tv_sec && now_ts.tv_nsec >= end->tv_nsec)) {
                 sigprocmask(SIG_SETMASK, &old, NULL);
                 return 0;
             }
-            rem.tv_sec = end.tv_sec - now_ts.tv_sec;
-            rem.tv_nsec = end.tv_nsec - now_ts.tv_nsec;
+            rem.tv_sec = end->tv_sec - now_ts.tv_sec;
+            rem.tv_nsec = end->tv_nsec - now_ts.tv_nsec;
             if (rem.tv_nsec < 0) { rem.tv_sec--; rem.tv_nsec += 1000000000L; }
             tp = &rem;
         }
@@ -857,7 +864,7 @@ static json_t *read_msg(void) {
     for (;;) {
         handle_intr();
         if (rd_pop(&ch.rd, &l)) { if ((j = parse_line(l))) return j; continue; }
-        int m = pselect_intr(1, in_turn && can_steer && !steer_eof && !intr_seen, -1);
+        int m = pselect_intr(1, in_turn && can_steer && !steer_eof && !intr_seen, NULL);
         if (m < 0) return NULL;
         if (m & 1) {
             int f = rd_feed(&ch.rd);
@@ -1240,11 +1247,17 @@ static char *oa_exec_bash(const char *cmd) {
     const char *av[] = {sh, "-c", cmd, NULL};
     if (spawn(av, lfd)) { close(lfd); unlink(lpath); return strdup("minar: failed to exec bash"); }
     close(ch.in), ch.in = -1;
+    const char *te = getenv("MINAR_BASH_TIMEOUT");
+    char *ep = NULL;
+    long tv = te && *te ? strtol(te, &ep, 10) : BASH_TIMEOUT;
+    int to = (!ep || !*ep) && tv >= 1 && tv <= 86400 ? (int)tv : BASH_TIMEOUT;
+    struct timespec dl = mono_after(to);
     int bg = 0;
     char tmp[4096];
     for (;;) {
-        int m = pselect_intr(1, can_steer && !steer_eof, -1);
+        int m = pselect_intr(1, can_steer && !steer_eof, &dl);
         if (m < 0) break;
+        if (m == 0) { bg = 2; break; }
         if (m & 1) {
             ssize_t k = read(ch.rd.fd, tmp, sizeof tmp);
             if (k == 0 || (k < 0 && errno != EINTR)) break;
@@ -1257,8 +1270,9 @@ static char *oa_exec_bash(const char *cmd) {
     if (bg) {
         close(ch.rd.fd), ch.rd.fd = -1;
         ch.pid = 0, ch_pgid = 0;
-        note("backgrounded pid %d (%s)", (int)bpid, lpath);
-        buf_fmt(&out, "[moved to background on user steer; pid %d, log: %s]\n", (int)bpid, lpath);
+        note("backgrounded pid %d (%s%s)", (int)bpid, bg == 2 ? "timeout, " : "", lpath);
+        if (bg == 1) buf_fmt(&out, "[moved to background on user steer; pid %d, log: %s]\n", (int)bpid, lpath);
+        else buf_fmt(&out, "[moved to background after %ds timeout; pid %d, log: %s]\n", to, (int)bpid, lpath);
     }
     int ex = bg ? 0 : reap_sub();
     off_t sz = lseek(lfd, 0, SEEK_END), pos = 0;
@@ -1394,7 +1408,7 @@ static int oa_turn(const char *full) {
                     buf_add(&errb, l, strlen(l));
                 }
             }
-            int m = pselect_intr(1, can_steer && !steer_eof, -1);
+            int m = pselect_intr(1, can_steer && !steer_eof, NULL);
             if (m < 0) break;
             if ((m & 1) && rd_feed(&ch.rd) <= 0) break;
             if (m & 4) host_accept();
@@ -1631,7 +1645,8 @@ retry_check:
             : base;
         backoff++;
         note("retrying in %ds (attempt %d, %s; Ctrl-C to stop)", delay, backoff, oa_resend ? "same window" : "handoff");
-        if (pselect_intr(0, 0, delay) < 0) { oa_resend = 0; note("retry cancelled"); rc = 130; break; }
+        struct timespec dl = mono_after(delay);
+        if (pselect_intr(0, 0, &dl) < 0) { oa_resend = 0; note("retry cancelled"); rc = 130; break; }
     }
     free(next), free(cmsg);
     return rc;

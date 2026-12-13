@@ -2164,6 +2164,17 @@ class T(unittest.TestCase):
                     else:
                         ev({'choices': [{'delta': {'content': 'end'}}]})
                     ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                elif k == 'bash_timeout':
+                    if n == 1:
+                        cmd = f'echo before-timeout; sleep 0.3; "{MINAR}" call status >/dev/null; sleep 20'
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'bt1', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
+                    elif n == 2:
+                        ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'bt2', 'type': 'function',
+                            'function': {'name': 'Bash', 'arguments': json.dumps({'command': done_cmd})}}]}}]})
+                    else:
+                        ev({'choices': [{'delta': {'content': 'end'}}]})
+                    ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
                 self.wfile.write(b'data: [DONE]\n\n')
 
         srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
@@ -2305,6 +2316,43 @@ class T(unittest.TestCase):
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertNotRegex(r.stderr, r'[^\n][·*] Bash')
                 finally: b.close()
+
+            # 9. P2-8: openai Bash timeout auto-backgrounds without killing; host calls don't reset deadline
+            import re
+            reqs.clear(); mode.update(kind='bash_timeout', n=0)
+            b = Box(OPENAI_BASE_URL=base, MINAR_BASH_TIMEOUT='1')
+            bg_pid, bg_log = None, None
+            try:
+                t0 = time.time()
+                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'slow')
+                dt = time.time() - t0
+                assert_clean(r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertLess(dt, 4.0, f'bash timeout did not trigger ({dt:.2f}s)')
+                self.assertIn('backgrounded pid ', r.stderr)
+                self.assertIn('timeout, ', r.stderr)
+                tout = [m['content'] for m in reqs[1]['messages'] if m['role'] == 'tool'][0]
+                self.assertIn('[moved to background after 1s timeout;', tout)
+                self.assertIn('before-timeout', tout)
+                m_bg = re.search(r'pid (\d+), log: ([^\]]+)', tout)
+                self.assertIsNotNone(m_bg, tout)
+                bg_pid, bg_log = int(m_bg.group(1)), m_bg.group(2)
+                # Process was detached alive, and SIGTERM to bg_pid terminates its group
+                os.kill(bg_pid, 0)
+                os.kill(bg_pid, signal.SIGTERM)
+                end_t = time.time() + 3.0
+                while time.time() < end_t:
+                    try: os.kill(bg_pid, 0)
+                    except ProcessLookupError: break
+                    time.sleep(0.05)
+            finally:
+                if bg_pid:
+                    try: os.killpg(bg_pid, signal.SIGKILL)
+                    except OSError: pass
+                if bg_log and os.path.exists(bg_log):
+                    try: os.unlink(bg_log)
+                    except OSError: pass
+                b.close()
         finally:
             srv.shutdown(); srv.server_close()
 
