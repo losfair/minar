@@ -157,6 +157,7 @@ static const Driver drivers[3];
 static const Driver *drv;
 static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
+static int max_retries = 5, last_exit;
 static char *sess_id, *sess_path, *digest_path, *proj_dir, *skills_dir, *hist_path, cwd[4096], self_bin[4096];
 #ifdef MINAR_HAS_SOURCE
 static const unsigned char minar_src[] = {
@@ -477,10 +478,9 @@ static void slot_flush(void) {
         if (slot[k].id) { log_tool(slot[k].name, slot[k].in, ""); slot_free(k); }
 }
 
-static int wait_exit(pid_t pid) {
-    int st;
+static int wait_exit(pid_t pid, int *st) {
     for (int i = 0; i < 40; i++) {
-        if (waitpid(pid, &st, WNOHANG) == pid) return 1;
+        if (waitpid(pid, st, WNOHANG) == pid) return 1;
         nanosleep(&(struct timespec){0, 50000000}, NULL);
     }
     return 0;
@@ -488,22 +488,45 @@ static int wait_exit(pid_t pid) {
 
 /* Close the resident child; the next turn starts a new context window. */
 static void close_child(void) {
-    int st;
+    int st = 0;
     if (!need_opening) need_opening = 2;
     if (!ch.pid) return;
     close(ch.in), close(ch.rd.fd);   /* closing stdout too: a chatty child cannot block on a full pipe */
-    if (!wait_exit(ch.pid)) {
+    if (!wait_exit(ch.pid, &st)) {
         kill(ch.pid, SIGTERM);
-        if (!wait_exit(ch.pid)) {
+        if (!wait_exit(ch.pid, &st)) {
             kill(ch.pid, SIGKILL);
             while (waitpid(ch.pid, &st, 0) < 0 && errno == EINTR) ;
         }
     }
+    last_exit = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
     free(ch.thread), free(ch.turn), free(ch.steer_q.p);
     ch.pid = 0, ch.thread = ch.turn = NULL, ch.steer_q = (Buf){0};
     base_in += win_in, base_cached += win_cached, base_out += win_out;
     win_in = win_cached = win_out = 0;
     slot_flush();
+}
+
+static int sleep_intr(int sec) {
+    struct timespec end, now_ts, rem;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += sec;
+    sigset_t blk, old;
+    sigemptyset(&blk);
+    sigaddset(&blk, SIGINT);
+    sigprocmask(SIG_BLOCK, &blk, &old);
+    for (;;) {
+        if (intr) { intr = 0; cancelled = 1; sigprocmask(SIG_SETMASK, &old, NULL); return -1; }
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        if (now_ts.tv_sec > end.tv_sec || (now_ts.tv_sec == end.tv_sec && now_ts.tv_nsec >= end.tv_nsec)) {
+            sigprocmask(SIG_SETMASK, &old, NULL);
+            return 0;
+        }
+        rem.tv_sec = end.tv_sec - now_ts.tv_sec;
+        rem.tv_nsec = end.tv_nsec - now_ts.tv_nsec;
+        if (rem.tv_nsec < 0) { rem.tv_sec--; rem.tv_nsec += 1000000000L; }
+        pselect(0, NULL, NULL, NULL, &rem, &old);
+    }
 }
 
 static void on_sigint(int s) { (void)s; intr++; }
@@ -930,39 +953,69 @@ static const Driver *find_driver(const char *n) {
 }
 
 static int turn(const char *msg) {
-    json_t *j;
-    int r = 0;
-    intr = intr_seen = 0;
-    if (!ch.pid) {
-        ctx = win = 0;
-        if (drv->start()) { fprintf(stderr, "[minar] failed to start %s\n", drv->name); close_child(); return 1; }
-        char *ccwd = utf8_clean(cwd);
-        logj(json_pack("{s:s,s:I,s:s,s:s?,s:s}", "t", "meta", "ts", now(), "driver", drv->name, "model", model, "cwd", ccwd));
-        free(ccwd);
+    char *cmsg = utf8_clean(msg);
+    int r = 2, logged_user = 0;
+    for (int attempt = 0; attempt <= max_retries; attempt++) {
+        json_t *j;
+        r = 0;
+        intr = intr_seen = last_exit = 0;
+        if (!ch.pid) {
+            ctx = win = 0;
+            if (drv->start()) {
+                fprintf(stderr, "[minar] failed to start %s\n", drv->name);
+                close_child();
+                r = 2;
+                goto retry_check;
+            }
+            char *ccwd = utf8_clean(cwd);
+            logj(json_pack("{s:s,s:I,s:s,s:s?,s:s}", "t", "meta", "ts", now(), "driver", drv->name, "model", model, "cwd", ccwd));
+            free(ccwd);
+        }
+        char *body;
+        if (logged_user) {
+            Buf b = {0};
+            buf_fmt(&b, "[minar] The previous attempt failed or exited mid-turn. Check the tail of the transcript "
+                        "(including any completed tool calls and mid-turn user messages), then continue and finish "
+                        "the request without repeating completed work:\n%s", cmsg);
+            body = b.p;
+        } else {
+            body = strdup(cmsg);
+            logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cmsg));
+            logged_user = 1;
+        }
+        char *raw = need_opening ? opening(body) : strdup(body);
+        char *full = utf8_clean(raw);
+        free(body), free(raw);
+        text.n = steer_buf.n = streamed = cancelled = need_opening = thinking = 0;
+        in_turn = last_nl = think_nl = 1;
+        drv->send(full);
+        free(full);
+        if (ansi) { fputs(MB_CUR_MAX > 1 ? "\033[2m…\033[0m" : "\033[2m...\033[0m", stderr); fflush(stderr); waiting_dot = 1; }
+        while (!r && (j = read_msg())) { r = drv->line(j); json_decref(j); }
+        clear_wait();
+        end_think();
+        in_turn = 0;
+        if (!last_nl) { putchar('\n'); fflush(stdout); last_nl = 1; }
+        slot_flush();
+        if (!r) { note("%s exited", drv->name); close_child(); r = 2; }
+        if (r == 1 || text.n)   /* no empty record for a turn that failed before saying anything */
+            logj(json_pack("{s:s,s:I,s:s,s:I}", "t", "assistant", "ts", now(), "text", text.n ? text.p : "", "ctx", (json_int_t)ctx));
+        if (r == 1) {
+            if (ch.pid && ctx >= limit()) {
+                note("ctx %lld >= %lld: next message opens a new context window", ctx, limit());
+                close_child();
+            }
+            break;
+        }
+        close_child();          /* error or crash: close child so retry opens a fresh handoff window */
+retry_check:
+        if (cancelled || intr_seen || last_exit == 127 || attempt >= max_retries) break;
+        int delay = attempt < 5 ? (1 << attempt) : 30;
+        if (delay > 30) delay = 30;
+        note("retrying in %ds (%d/%d, fresh context window via handoff; Ctrl-C to stop)", delay, attempt + 1, max_retries);
+        if (sleep_intr(delay)) { note("retry cancelled"); break; }
     }
-    char *raw = need_opening ? opening(msg) : strdup(msg);
-    char *cmsg = utf8_clean(msg), *full = utf8_clean(raw);
-    free(raw);
-    logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cmsg));
     free(cmsg);
-    text.n = steer_buf.n = streamed = cancelled = need_opening = thinking = 0;
-    in_turn = last_nl = think_nl = 1;
-    drv->send(full);
-    free(full);
-    if (ansi) { fputs(MB_CUR_MAX > 1 ? "\033[2m…\033[0m" : "\033[2m...\033[0m", stderr); fflush(stderr); waiting_dot = 1; }
-    while (!r && (j = read_msg())) { r = drv->line(j); json_decref(j); }
-    clear_wait();
-    end_think();
-    in_turn = 0;
-    if (!last_nl) { putchar('\n'); fflush(stdout); last_nl = 1; }
-    slot_flush();
-    if (!r) { note("%s exited", drv->name); close_child(); r = 2; }
-    if (r == 1 || text.n)   /* no empty record for a turn that failed before saying anything */
-        logj(json_pack("{s:s,s:I,s:s,s:I}", "t", "assistant", "ts", now(), "text", text.n ? text.p : "", "ctx", (json_int_t)ctx));
-    if (ch.pid && ctx >= limit()) {
-        note("ctx %lld >= %lld: next message opens a new context window", ctx, limit());
-        close_child();
-    }
     return r != 1;
 }
 
@@ -979,7 +1032,7 @@ static void status(void) {
 }
 
 static void usage(void) {
-    fputs("usage: minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume ID] [-p PROMPT]\n"
+    fputs("usage: minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--retries N] [--resume ID] [-p PROMPT]\n"
           "       minar --source\n"
           "REPL: /handoff [prompt]  /switch <driver> [model]  /status  /quit\n", stderr);
     exit(2);
@@ -1121,6 +1174,12 @@ int main(int argc, char **argv) {
         if (eq(a, "--driver")) { if (!(drv = find_driver(v))) usage(); }
         else if (eq(a, "--model")) { free(model); model = strdup(v); }
         else if (eq(a, "--handoff-at")) { if (!((handoff_at = atof(v)) > 0 && handoff_at < 1e15)) usage(); }
+        else if (eq(a, "--retries")) {
+            char *e = NULL;
+            long n = strtol(v, &e, 10);
+            if (!*v || *e || n < 0 || n > 100) usage();
+            max_retries = (int)n;
+        }
         else if (eq(a, "--resume")) resume = v;
         else if (eq(a, "-p")) prompt = v;
         else usage();
