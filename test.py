@@ -51,6 +51,7 @@ def starts_count():
     with open(LOG) as f: return sum(1 for l in f if json.loads(l).get('ev') == 'start')
 
 def claude():
+    nudge_step = 0
     while True:
         m = inp()
         if m.get('type') != 'user': continue
@@ -58,6 +59,28 @@ def claude():
         def delta(s): out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': s}}})
         def use(*blocks): out({'type': 'assistant', 'message': {'content': list(blocks), 'usage': {'input_tokens': n // 2, 'cache_creation_input_tokens': n // 4, 'cache_read_input_tokens': n - n // 2 - n // 4}}})
         def res(id, c): out({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': id, 'content': c}]}})
+        def fin(in_tok=None):
+            mu = {'claude-x': {'contextWindow': WIN}, 'claude-small': {'contextWindow': 1000}} if WIN else {}
+            k = n if in_tok is None else in_tok
+            out({'type': 'result', 'subtype': 'success', 'is_error': False,
+                 'usage': {'input_tokens': k, 'cache_creation_input_tokens': k * 2, 'cache_read_input_tokens': k * 4, 'output_tokens': 17},
+                 'modelUsage': mu})
+        if 'NUDGE_PROGRESS' in t or nudge_step > 0:
+            nudge_step += 1
+            if nudge_step < 3:
+                use({'type': 'tool_use', 'id': 'tn%d' % nudge_step, 'name': 'Bash', 'input': {'command': 'step %d' % nudge_step}})
+                res('tn%d' % nudge_step, 'ok')
+                msg = 'finished step %d, next step soon' % nudge_step
+                delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
+            msg = 'all 3 steps complete\n[done]'
+            nudge_step = 0
+            delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
+        if 'NEED_HUMAN' in t:
+            msg = 'Which port should I bind?\n[need_human] choose port'
+            delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
+        if 'STUBBORN' in t or 'ended without a terminal state' in t:
+            msg = 'just chatting without state'
+            delta(msg); use({'type': 'text', 'text': msg}); fin(5); continue
         if 'HANG' in t: delta('hanging'); hang()
         if 'PROGCRASH' in t:
             sc = starts_count()
@@ -80,13 +103,13 @@ def claude():
             out({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'working'}]}})
             out({'type': 'result', 'subtype': 'success', 'is_error': False, 'queued_turn_count': 0,
                  'user_message_uuids': [m.get('uuid')], 'usage': {'input_tokens': 5, 'output_tokens': 2}, 'modelUsage': {}})
-            delta('after-steer'); use({'type': 'text', 'text': 'after-steer'})
+            delta('after-steer\n[done]'); use({'type': 'text', 'text': 'after-steer\n[done]'})
             out({'type': 'result', 'subtype': 'success', 'is_error': False, 'queued_turn_count': 0,
                  'user_message_uuids': [s.get('uuid')], 'usage': {'input_tokens': 5, 'output_tokens': 2}, 'modelUsage': {}}); continue
         if 'STEER' in t:
             delta('working...'); log(ev='waiting'); s = inp()
             stxt = s['message']['content'][0]['text']
-            delta(' -> ' + stxt); use({'type': 'text', 'text': 'working... -> ' + stxt})
+            delta(' -> ' + stxt + '\n[done]'); use({'type': 'text', 'text': 'working... -> ' + stxt + '\n[done]'})
             out({'type': 'result', 'subtype': 'success', 'is_error': False,
                  'usage': {'input_tokens': 10, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 0, 'output_tokens': 5},
                  'modelUsage': {'claude-x': {'contextWindow': WIN}}}); continue
@@ -102,7 +125,7 @@ def claude():
             use({'type': 'tool_use', 'id': 'ts1', 'name': 'Bash', 'input': {'command': 'echo emoji'}})
             sys.stdout.write('{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"ts1","content":"cut \\ud83d ok"}]}}\n')
             sys.stdout.flush()
-            delta('hi'); use({'type': 'text', 'text': 'hi'})
+            delta('hi\n[done]'); use({'type': 'text', 'text': 'hi\n[done]'})
             sys.stdout.write('{"type":"result","subtype":"success","is_error":false,"result":"done \\ud83d","usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{}}\n')
             sys.stdout.flush(); continue
         if 'NULOUT' in t:
@@ -114,12 +137,9 @@ def claude():
         if 'THINK' in t:
             out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'plan: '}}})
             out({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'check claude'}}})
-        delta('Hello '); delta('from claude')
-        use({'type': 'text', 'text': 'Hello from claude'})
-        mu = {'claude-x': {'contextWindow': WIN}, 'claude-small': {'contextWindow': 1000}} if WIN else {}
-        out({'type': 'result', 'subtype': 'success', 'is_error': False,
-             'usage': {'input_tokens': n, 'cache_creation_input_tokens': n * 2, 'cache_read_input_tokens': n * 4, 'output_tokens': 17},
-             'modelUsage': mu})
+        delta('Hello '); delta('from claude\n[done]')
+        use({'type': 'text', 'text': 'Hello from claude\n[done]'})
+        fin()
 
 def codex():
     while True:
@@ -151,8 +171,8 @@ def codex():
                 t2 = 'tu-%d' % m2['id']
                 out({'id': m2['id'], 'result': {'turn': {'id': t2}}})
                 stxt = m2['params']['input'][0]['text']
-                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'recovered:' + stxt}})
-                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'recovered:' + stxt}}})
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': 'recovered:' + stxt + '\n[done]'}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'recovered:' + stxt + '\n[done]'}}})
                 out({'method': 'turn/completed', 'params': {'turn': {'id': t2, 'status': 'completed'}}}); continue
             if 'STEER' in t:
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'working...'}})
@@ -160,8 +180,8 @@ def codex():
                 assert s.get('method') == 'turn/steer' and s['params']['expectedTurnId'] == turn, s
                 stxt = s['params']['input'][0]['text']
                 out({'id': s['id'], 'result': {'turnId': turn}})
-                out({'method': 'item/agentMessage/delta', 'params': {'delta': ' -> ' + stxt}})
-                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'working... -> ' + stxt}}})
+                out({'method': 'item/agentMessage/delta', 'params': {'delta': ' -> ' + stxt + '\n[done]'}})
+                out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'working... -> ' + stxt + '\n[done]'}}})
                 done('completed'); continue
             if 'SLOW' in t:
                 out({'method': 'item/agentMessage/delta', 'params': {'delta': 'partial'}})
@@ -176,8 +196,8 @@ def codex():
                 out({'method': 'item/reasoning/summaryTextDelta', 'params': {'delta': 'step 1'}})
                 out({'method': 'item/reasoning/summaryPartAdded', 'params': {'summaryIndex': 1}})
                 out({'method': 'item/reasoning/summaryTextDelta', 'params': {'delta': 'step 2'}})
-            for d in ('Hello ', 'from codex'): out({'method': 'item/agentMessage/delta', 'params': {'delta': d}})
-            out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'Hello from codex'}}})
+            for d in ('Hello ', 'from codex\n[done]'): out({'method': 'item/agentMessage/delta', 'params': {'delta': d}})
+            out({'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'text': 'Hello from codex\n[done]'}}})
             out({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {
                 'last': {'inputTokens': n},
                 'total': {'inputTokens': n * 5, 'cachedInputTokens': n * 3, 'outputTokens': 23},
@@ -212,7 +232,7 @@ def agy():
                 out({'jsonrpc': '2.0', 'id': s['id'], 'error': {'code': -32000, 'message': 'busy'}})
                 upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'ct1', 'status': 'completed', 'name': 'Bash',
                      'rawInput': {'command': 'true'}, 'rawOutput': {'output': 'ok'}})
-                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'part2'}})
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'part2\n[done]'}})
                 ok({'stopReason': 'end_turn', 'usage': {'inputTokens': 5, 'cachedReadTokens': 0, 'cachedWriteTokens': 0, 'outputTokens': 2}})
                 continue
             if 'STEER' in t:
@@ -221,7 +241,7 @@ def agy():
                 assert s.get('method') == 'session/prompt', s
                 stxt = s['params']['prompt'][0]['text']
                 ok({'stopReason': 'end_turn', 'usage': {'inputTokens': 10, 'cachedReadTokens': 2, 'cachedWriteTokens': 0, 'outputTokens': 3}})
-                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': ' -> ' + stxt}})
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': ' -> ' + stxt + '\n[done]'}})
                 out({'jsonrpc': '2.0', 'id': s['id'], 'result': {'stopReason': 'end_turn',
                      'usage': {'inputTokens': 20, 'cachedReadTokens': 4, 'cachedWriteTokens': 0, 'outputTokens': 7}}})
                 continue
@@ -241,7 +261,7 @@ def agy():
             if 'THINK' in t:
                 upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'gemini '}})
                 upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'reasoning summary'}})
-            for d in ('Hello ', 'from agy'):
+            for d in ('Hello ', 'from agy\n[done]'):
                 upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': d}})
             upd({'sessionUpdate': 'usage_update', 'used': n, 'size': WIN})
             ok({'stopReason': 'end_turn', 'usage': {
@@ -358,7 +378,7 @@ class T(unittest.TestCase):
         self.assertEqual(r[0]['driver'], 'claude'); self.assertIsNone(r[0]['model']); self.assertEqual(r[0]['cwd'], b.cwd)
         self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('WebSearch', 'q two', 'two-out'))
         self.assertEqual((r[3]['name'], r[3]['in'], r[3]['out']), ('Bash', 'echo one', 'one-out'))
-        self.assertEqual((r[4]['text'], r[4]['ctx']), ('Hello from claude', 100))
+        self.assertEqual((r[4]['text'], r[4]['ctx']), ('Hello from claude\n[done]', 100))
         big = r[6]['out']
         self.assertEqual(big, 'A' * 16384 + '\n...[omitted 7232 bytes]...\n' + 'B' * 16384)
         self.assertEqual(r[7]['ctx'], 5000)
@@ -399,7 +419,7 @@ class T(unittest.TestCase):
         self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('Bash', 'ls', 'file.txt\n'))
         self.assertEqual((r[3]['name'], r[3]['in']), ('WebSearch', 'weather'))
         self.assertEqual(len(r[6]['out']), 32768 + len('\n...[omitted 7232 bytes]...\n'))
-        self.assertEqual((r[4]['text'], r[4]['ctx'], r[8]['ctx']), ('Hello from codex', 100, 777))
+        self.assertEqual((r[4]['text'], r[4]['ctx'], r[8]['ctx']), ('Hello from codex\n[done]', 100, 777))
 
     def test_codex_model(self):
         self.b.run('--driver', 'codex', '--model', 'gpt-x', '-p', 'hi')
@@ -428,7 +448,7 @@ class T(unittest.TestCase):
         self.assertEqual(r[0]['model'], 'gem-9')
         self.assertEqual((r[2]['name'], r[2]['in'], r[2]['out']), ('Bash', 'ls', 'file.txt'))
         self.assertIn('[omitted 7232 bytes]', r[5]['out'])
-        self.assertEqual((r[3]['text'], r[6]['ctx']), ('Hello from agy', 4242))
+        self.assertEqual((r[3]['text'], r[6]['ctx']), ('Hello from agy\n[done]', 4242))
 
     def test_agy_no_model(self):
         self.b.run('--driver', 'agy', '-p', 'hi')
@@ -441,7 +461,7 @@ class T(unittest.TestCase):
                 p = b.run('--driver', d, '-p', 'MULTI')
                 self.assertEqual(p.returncode, 0, p.stderr)
                 a = [r for r in b.records() if r['t'] == 'assistant'][0]
-                self.assertEqual(a['text'], 'First.\nSecond\nHello from ' + d)
+                self.assertEqual(a['text'], 'First.\nSecond\nHello from ' + d + '\n[done]')
             finally: b.close()
 
     def test_agy_tool_names(self):
@@ -548,7 +568,7 @@ class T(unittest.TestCase):
         b = self.b
         p = b.run('-p', 'hello')
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout, 'Hello from claude\n')
+        self.assertEqual(p.stdout, 'Hello from claude\n[done]\n')
         sid = b.sessions()[0][:-6]
         self.assertIn(sid, p.stderr)
         self.assertEqual(b.events(ev='eof')[0]['pid'], b.starts()[0]['pid'])
@@ -887,9 +907,9 @@ class T(unittest.TestCase):
 
     def test_reasoning_summary_all_drivers(self):
         cases = [
-            ('claude', 'plan: check claude', 'Hello from claude'),
-            ('codex', 'step 1\nstep 2', 'Hello from codex'),
-            ('agy', 'gemini reasoning summary', 'Hello from agy'),
+            ('claude', 'plan: check claude', 'Hello from claude\n[done]'),
+            ('codex', 'step 1\nstep 2', 'Hello from codex\n[done]'),
+            ('agy', 'gemini reasoning summary', 'Hello from agy\n[done]'),
         ]
         for drv, expected_think, expected_ans in cases:
             b = Box()
@@ -959,7 +979,7 @@ class T(unittest.TestCase):
                 users = [x['text'] for x in recs if x['t'] == 'user']
                 self.assertEqual(users, ['STEER task', 'pivot now'], drv)
                 asst = [x['text'] for x in recs if x['t'] == 'assistant']
-                self.assertEqual(asst, ['working... -> pivot now'], drv)
+                self.assertEqual(asst, ['working... -> pivot now\n[done]'], drv)
             finally:
                 b.close()
 
@@ -1073,7 +1093,7 @@ class T(unittest.TestCase):
                 r = b.run('--driver', drv, '-p', 'CRASHONCE do task')
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
                 self.assertIn('retrying in 1s (attempt 1, fresh context window via handoff', r.stderr)
-                self.assertEqual(r.stdout.strip(), 'Hello from ' + drv)
+                self.assertEqual(r.stdout.strip(), 'Hello from ' + drv + '\n[done]')
                 sts = b.starts()
                 self.assertEqual(len(sts), 2, drv)
                 p2 = b.prompts(sts[1]['pid'])[0]
@@ -1092,7 +1112,7 @@ class T(unittest.TestCase):
                 r = b.run('--driver', drv, '-p', 'ERRONCE do task')
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
                 self.assertIn('retrying in 1s (attempt 1, fresh context window via handoff', r.stderr)
-                self.assertEqual(r.stdout.strip(), 'Hello from ' + drv)
+                self.assertEqual(r.stdout.strip(), 'Hello from ' + drv + '\n[done]')
                 sts = b.starts()
                 self.assertEqual(len(sts), 2, drv)
                 p2 = b.prompts(sts[1]['pid'])[0]
@@ -1137,7 +1157,7 @@ class T(unittest.TestCase):
     def test_lone_surrogate_and_blank_line(self):
         r = self.b.run('-p', 'SURROGATE')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), 'hi')
+        self.assertEqual(r.stdout.strip(), 'hi\n[done]')
         tools = [x for x in self.b.records() if x['t'] == 'tool']
         self.assertEqual(len(tools), 1)
         self.assertEqual(tools[0]['out'], 'cut \ufffd ok')
@@ -1194,7 +1214,7 @@ class T(unittest.TestCase):
         b1, _ = run_pty('claude', 'STEERRACE q1', 'late steer', b'after-steer')
         try:
             asst = [x['text'] for x in b1.records() if x['t'] == 'assistant']
-            self.assertEqual(asst, ['working\nafter-steer'])
+            self.assertEqual(asst, ['working\nafter-steer\n[done]'])
             users = [e['msg'] for e in b1.events(ev='recv') if e['msg'].get('type') == 'user']
             self.assertTrue(all(m.get('uuid', '').startswith('minar-') for m in users))
         finally:
@@ -1204,7 +1224,7 @@ class T(unittest.TestCase):
         b2, _ = run_pty('codex', 'STEERREFUSE q1', 'followup', b'recovered:followup')
         try:
             asst = [x['text'] for x in b2.records() if x['t'] == 'assistant']
-            self.assertEqual(asst, ['first\nrecovered:followup'])
+            self.assertEqual(asst, ['first\nrecovered:followup\n[done]'])
         finally:
             b2.close()
 
@@ -1213,7 +1233,43 @@ class T(unittest.TestCase):
         try:
             self.assertEqual(len(b3.starts()), 1)
             asst = [x['text'] for x in b3.records() if x['t'] == 'assistant']
-            self.assertEqual(asst, ['part1\npart2'])
+            self.assertEqual(asst, ['part1\npart2\n[done]'])
+        finally:
+            b3.close()
+
+    def test_turn_end_contract_nudge_and_cap(self):
+        # 1. Premature stop with tool progress keeps nudging (resetting nudge count) until [done]
+        b1 = Box()
+        try:
+            r = b1.run('-p', 'NUDGE_PROGRESS')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('all 3 steps complete', r.stdout)
+            self.assertEqual(len(b1.prompts()), 3)
+            nudges = [l for l in r.stderr.splitlines() if 'nudging to continue' in l]
+            self.assertEqual(len(nudges), 2, nudges)
+            self.assertTrue(all('(1/2)' in l for l in nudges), nudges)
+        finally:
+            b1.close()
+
+        # 2. [need_human] stops immediately without nudging
+        b2 = Box()
+        try:
+            r = b2.run('-p', 'NEED_HUMAN')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('[need_human]', r.stdout)
+            self.assertEqual(len(b2.prompts()), 1)
+            self.assertNotIn('nudging', r.stderr)
+        finally:
+            b2.close()
+
+        # 3. Stubborn agent with zero tools stops after 2 consecutive nudges (3 total sends)
+        b3 = Box()
+        try:
+            r = b3.run('-p', 'STUBBORN')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(b3.prompts()), 3)
+            self.assertIn('nudging to continue (1/2)', r.stderr)
+            self.assertIn('nudging to continue (2/2)', r.stderr)
         finally:
             b3.close()
 

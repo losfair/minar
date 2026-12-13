@@ -34,6 +34,11 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 - `--handoff-at`: below 1 it is a fraction of the window the agent reports
   (200000 if it reports none); 1 or more is an absolute token count. When the
   last turn's context reaches it, the next message opens a new window.
+- Turn-end contract (inspired by `monoid`): the agent ends every reply with a
+  final `[done]` or `[need_human]` line. If it stops prematurely without a
+  terminal state (e.g. narrating mid-task progress or pausing unnecessarily),
+  minar automatically nudges it to keep working (resetting the nudge counter on
+  tool progress; capped at 2 consecutive no-tool nudges; Ctrl-C stops immediately).
 - Automatic recovery: when the agent crashes or stops with a turn error
   (outage, overload, quota exhaustion), minar retries indefinitely with
   exponential backoff (`1s → 2s → 4s → ... → 30m` cap with jitter, resetting

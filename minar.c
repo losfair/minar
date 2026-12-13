@@ -459,7 +459,9 @@ static char *opening(const char *msg) {
 #endif
     buf_fmt(&o, "[minar] %s %s. %s: %s (JSONL, t=meta|user|tool|assistant; other sessions in ~/.minar/sessions/).\n"
             "Use only Bash and WebSearch.%s "
-            "Global rules/facts go in %s (<= 8 KB); per-project notes go in ~/.minar/projects/<name>.md (<= 24 KB, read on demand). %s\n%s%s%s---\n",
+            "Global rules/facts go in %s (<= 8 KB); per-project notes go in ~/.minar/projects/<name>.md (<= 24 KB, read on demand). %s\n"
+            "End every reply with a final line starting with `[done]` (only when everything requested is finished and verified; a mid-task step is not done) "
+            "or `[need_human]` (only when a real unresolved question/decision blocks you). Otherwise do not stop—keep working now.\n%s%s%s---\n",
             need_opening == 1 ? "Session" : "New context window for session", sess_id,
             need_opening == 1 ? "Transcript" : "Earlier transcript", sess_path,
             src_hint.p ? src_hint.p : "", digest_path,
@@ -1003,9 +1005,23 @@ static const Driver *find_driver(const char *n) {
     return NULL;
 }
 
+/* Check whether the last non-empty line declares [done] or [need_human]. */
+static int end_state(const char *s, size_t n) {
+    while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    if (!n) return 0;
+    size_t i = n;
+    while (i && s[i - 1] != '\n') i--;
+    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '*' || s[i] == '`')) i++;
+    const char *p = s + i;
+    size_t len = n - i;
+    if ((len >= 6 && !strncmp(p, "[done]", 6)) || (len >= 10 && !strncmp(p, "[all_done]", 10))) return 1;
+    if (len >= 12 && !strncmp(p, "[need_human]", 12)) return 2;
+    return 0;
+}
+
 static int turn(const char *msg) {
     char *cmsg = utf8_clean(msg);
-    int r = 2, logged_user = 0, backoff = 0;
+    int r = 2, logged_user = 0, backoff = 0, nudges = 0, phase = 0;
     steered = 0;
     for (int attempt = 0;; attempt++) {
         json_t *j;
@@ -1023,7 +1039,12 @@ static int turn(const char *msg) {
             logj(json_pack("{s:s,s:I,s:s,s:s?,s:s}", "t", "meta", "ts", now(), "driver", drv->name, "model", model, "cwd", ccwd));
         }
         char *body;
-        if (logged_user) {
+        if (phase == 2) {
+            body = strdup("[minar] Your turn ended without a terminal state. If anything requested is still unfinished, "
+                          "keep working now instead of waiting for a reply. Only end with a final line starting with "
+                          "`[done]` (everything finished, with evidence) or `[need_human]` (a real unresolved "
+                          "question/decision that blocks you—do not ask permission to continue already-requested work).");
+        } else if (logged_user) {
             Buf b = {0};
             buf_fmt(&b, "[minar] The previous attempt failed or exited mid-turn. Check the tail of the transcript "
                         "(including any completed tool calls and mid-turn user messages), then continue and finish "
@@ -1054,9 +1075,16 @@ static int turn(const char *msg) {
                 note("ctx %lld >= %lld: next message opens a new context window", ctx, limit());
                 close_child();
             }
-            break;
+            if (cancelled || end_state(text.p, text.n)) break;
+            if (turn_tools > 0) nudges = 0;
+            if (++nudges > 2) break;
+            backoff = 0;
+            phase = 2;
+            note("no terminal state ([done]/[need_human]); nudging to continue (%d/2)", nudges);
+            continue;
         }
         close_child();
+        phase = 1;
 retry_check:
         if (cancelled || intr_seen || intr || last_exit == 127) break;
         if (turn_tools > 0 || text.n > 0) backoff = 0;   /* real progress resets retry count & backoff */
