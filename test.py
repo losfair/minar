@@ -852,7 +852,7 @@ class T(unittest.TestCase):
         proc = subprocess.Popen([MINAR], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
         os.close(slave)
         buf = bytearray()
-        def drain(wait_for=None, timeout=5.0):
+        def drain(wait_for=None, timeout=5.0, since=0):
             end = time.time() + timeout
             while time.time() < end:
                 r, _, _ = select.select([master], [], [], 0.05)
@@ -863,28 +863,37 @@ class T(unittest.TestCase):
                         buf.extend(chunk)
                     except OSError:
                         break
-                if wait_for and wait_for in buf:
+                if wait_for and wait_for in buf[since:]:
                     return True
-            return wait_for is None or wait_for in buf
+            return wait_for is None or wait_for in buf[since:]
+        prompt = '❯'.encode('utf-8')
         try:
-            self.assertTrue(drain(b'[claude]'), buf.decode('utf-8', 'replace'))
+            self.assertTrue(drain(prompt), buf.decode('utf-8', 'replace'))
             # Tab-complete /sta -> /status
+            p = len(buf)
             os.write(master, b'/sta\t\r')
-            self.assertTrue(drain(b'handoff at'), buf.decode('utf-8', 'replace'))
+            self.assertTrue(drain(b'handoff at', since=p), buf.decode('utf-8', 'replace'))
+            self.assertTrue(drain(prompt, since=buf.rfind(b'handoff at')), buf.decode('utf-8', 'replace'))
             # Send a prompt with CJK + backspace ('你x\x7f好')
+            p = len(buf)
             os.write(master, '你x\x7f好\r'.encode('utf-8'))
-            self.assertTrue(drain(b'Hello from claude'), buf.decode('utf-8', 'replace'))
+            self.assertTrue(drain(b'Hello from claude', since=p), buf.decode('utf-8', 'replace'))
+            self.assertTrue(drain(prompt, since=buf.rfind(b'Hello from claude')), buf.decode('utf-8', 'replace'))
             # Ctrl-C at idle prompt must not exit
-            time.sleep(0.15)
+            time.sleep(0.1)
             os.write(master, b'\x03')
-            time.sleep(0.15)
+            time.sleep(0.1)
+            drain(timeout=0.05)
             # Unknown slash command rejected locally
+            p = len(buf)
             os.write(master, b'/bogus\r')
-            self.assertTrue(drain(b'unknown command: /bogus'), buf.decode('utf-8', 'replace'))
+            self.assertTrue(drain(b'unknown command: /bogus', since=p), buf.decode('utf-8', 'replace'))
+            self.assertTrue(drain(prompt, since=buf.rfind(b'unknown command: /bogus')), buf.decode('utf-8', 'replace'))
             # Arrow-up recalls '/bogus', twice recalls '你好'
+            p = len(buf)
             os.write(master, b'\x1b[A\x1b[A\r')
-            self.assertTrue(drain(b'[claude '), buf.decode('utf-8', 'replace'))
-            time.sleep(0.2)
+            self.assertTrue(drain(b'Hello from claude', since=p), buf.decode('utf-8', 'replace'))
+            self.assertTrue(drain(prompt, since=buf.rfind(b'Hello from claude')), buf.decode('utf-8', 'replace'))
             os.write(master, b'/quit\r')
             drain(timeout=3.0)
             proc.wait(timeout=10)
@@ -1011,13 +1020,21 @@ class T(unittest.TestCase):
                     os.write(master, b'STEER task\r')
                     b.wait_ev(ev='waiting', pump=lambda: drain(timeout=0.02))
                     # Type a mid-turn steering message while the agent is blocked
+                    prompt = '❯'.encode('utf-8')
                     os.write(master, b'pivot now\r')
                     self.assertTrue(drain(b'-> pivot now'), buf.decode('utf-8', 'replace'))
-                    time.sleep(0.15)
+                    p = buf.rfind(b'-> pivot now')
+                    end_p = time.time() + 5.0
+                    while prompt not in buf[p:] and time.time() < end_p:
+                        drain(timeout=0.05)
                     if drv == 'agy':
                         # Verify both detached + steered usage were summed (10+2+20+4=36, cached 6, out 10)
                         os.write(master, b'/status\r')
                         self.assertTrue(drain(b'tokens input 36 cached 6 output 10'), buf.decode('utf-8', 'replace'))
+                        p = buf.rfind(b'tokens input 36 cached 6 output 10')
+                        end_p = time.time() + 5.0
+                        while prompt not in buf[p:] and time.time() < end_p:
+                            drain(timeout=0.05)
                     os.write(master, b'/quit\r')
                     drain(timeout=3.0)
                     proc.wait(timeout=10)
@@ -1129,7 +1146,10 @@ class T(unittest.TestCase):
             self.b.wait_ev(ev='waiting', pump=lambda: drain(timeout=0.02))
             proc.send_signal(signal.SIGINT)
             self.assertTrue(drain(b'interrupting'), buf.decode('utf-8', 'replace'))
-            time.sleep(0.3)
+            p = buf.rfind(b'interrupting')
+            end_p = time.time() + 5.0
+            while '❯'.encode('utf-8') not in buf[p:] and time.time() < end_p:
+                drain(timeout=0.05)
             # Single Ctrl-D must exit immediately (not swallowed by residual intr)
             os.write(master, b'\x04')
             drain(timeout=3.0)
