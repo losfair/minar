@@ -32,10 +32,11 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 
 ## Use
 
-    minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT]
+    minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT]
     minar call <tool> [arg...]
     minar --source | --version
 
+- `--driver openai`: native OpenAI-compatible Chat Completions with reasoning (`reasoning_content` / `reasoning` / `reasoning_details`) + `Bash` tool via `curl` SSE (no extra link deps). Uses `OPENAI_BASE_URL` (default `https://api.openai.com/v1`), optional `OPENAI_API_KEY`, `--model` / `OPENAI_MODEL`, and optional `OPENAI_REASONING_EFFORT`.
 - `--resume [ID]`: with `ID`, resume that session in a fresh context window; without `ID`, list saved sessions (`id<TAB>title<TAB>cwd`, newest first).
 - `--source`: print the embedded comment-stripped, whitespace-compacted `minar.c`
   so the agent can inspect its own runtime on demand via `Bash` (0 context cost otherwise).

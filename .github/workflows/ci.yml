@@ -72,7 +72,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           docker run --rm -e VERSION="${{ steps.ver.outputs.tag }}" -v "$PWD:/src" -w /src alpine:3.21 sh -euxc '
-            apk add --no-cache gcc musl-dev make python3 jansson-dev jansson-static libedit-dev libedit-static ncurses-dev ncurses-static file
+            apk add --no-cache gcc musl-dev make python3 curl jansson-dev jansson-static libedit-dev libedit-static ncurses-dev ncurses-static file
             make minar VERSION="$VERSION" LDFLAGS="-static" LDLIBS="-ljansson -ledit -lncursesw"
             strip minar
             file minar

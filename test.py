@@ -1817,6 +1817,129 @@ class T(unittest.TestCase):
         finally:
             b.close()
 
+    def test_openai_driver(self):
+        # Local mock OpenAI-compatible SSE server: tests reasoning_content + reasoning_details round-trip,
+        # Bash tool execution + host `minar call done`, HTTP 429 retry, mid-turn handoff, and missing model.
+        import http.server, threading
+        reqs = []
+        mode = {'kind': 'normal', 'n': 0}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                ln = int(self.headers.get('Content-Length', '0'))
+                body = json.loads(self.rfile.read(ln).decode('utf-8'))
+                reqs.append((self.headers.get('Authorization'), body))
+                mode['n'] += 1
+                n = mode['n']
+                if mode['kind'] == 'retry429' and n == 1:
+                    self.send_response(429); self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"rate limited"}}')
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                def send_ev(obj):
+                    self.wfile.write(('data: ' + json.dumps(obj) + '\n\n').encode('utf-8'))
+                    self.wfile.flush()
+                if mode['kind'] == 'mid_ho':
+                    if n == 1:
+                        send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'c1', 'type': 'function',
+                                 'function': {'name': 'Bash', 'arguments': '{"command":"echo step1"}'}}]}}]})
+                        send_ev({'choices': [], 'usage': {'prompt_tokens': 800000, 'completion_tokens': 10}})
+                    elif n == 2:
+                        cmd = f'"{MINAR}" call done rotated'
+                        send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'c2', 'type': 'function',
+                                 'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
+                        send_ev({'choices': [], 'usage': {'prompt_tokens': 200, 'completion_tokens': 10}})
+                    else:
+                        send_ev({'choices': [{'delta': {'content': 'done after rotate'}}]})
+                        send_ev({'choices': [], 'usage': {'prompt_tokens': 250, 'completion_tokens': 5}})
+                elif mode['kind'] == 'normal' and n == 1:
+                    send_ev({'choices': [{'delta': {'reasoning_content': 'think ', 'reasoning_details': [{'type': 'reasoning.text', 'text': 'think ', 'index': 0}]}}]})
+                    send_ev({'choices': [{'delta': {'reasoning_content': 'more', 'reasoning_details': [{'type': 'reasoning.text', 'text': 'more', 'index': 0}]}}]})
+                    cmd = f'echo oa-ok && "{MINAR}" call done verified'
+                    arg = json.dumps({'command': cmd})
+                    send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'tc_1', 'type': 'function', 'function': {'name': 'Bash', 'arguments': arg[:10]}}]}}]})
+                    send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': arg[10:]}}]}}]})
+                    send_ev({'choices': [], 'usage': {'prompt_tokens': 300, 'completion_tokens': 20, 'prompt_tokens_details': {'cached_tokens': 50}}})
+                else:
+                    if mode['kind'] == 'retry429':
+                        cmd = f'"{MINAR}" call done after429'
+                        if n == 2:
+                            send_ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'tc_r', 'type': 'function', 'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
+                            send_ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                            self.wfile.write(b'data: [DONE]\n\n'); return
+                    send_ev({'choices': [{'delta': {'content': 'Hello '}}]})
+                    send_ev({'choices': [{'delta': {'content': 'from openai'}}]})
+                    send_ev({'choices': [], 'usage': {'prompt_tokens': 400, 'completion_tokens': 15, 'prompt_tokens_details': {'cached_tokens': 100}}})
+                self.wfile.write(b'data: [DONE]\n\n')
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        base = f'http://127.0.0.1:{srv.server_address[1]}/v1'
+        try:
+            # 1. Normal SSE + reasoning + Bash + minar call done + reasoning_content/details echoed back
+            b = Box(OPENAI_BASE_URL=base, OPENAI_API_KEY='sk-test-123', OPENAI_REASONING_EFFORT='medium')
+            try:
+                r = b.run('--driver', 'openai', '--model', 'test-r1', '-p', 'do task')
+                assert_clean(r.stderr)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), 'Hello from openai')
+                self.assertIn('think more', r.stderr)
+                self.assertEqual(len(reqs), 2)
+                self.assertEqual(reqs[0][0], 'Bearer sk-test-123')
+                self.assertEqual(reqs[0][1]['reasoning_effort'], 'medium')
+                # Verify assistant message in req #2 preserved reasoning_content & merged reasoning_details
+                asst = [m for m in reqs[1][1]['messages'] if m['role'] == 'assistant'][0]
+                self.assertEqual(asst['reasoning_content'], 'think more')
+                self.assertEqual(asst['reasoning_details'], [{'type': 'reasoning.text', 'text': 'think more', 'index': 0}])
+                tool_m = [m for m in reqs[1][1]['messages'] if m['role'] == 'tool'][0]
+                self.assertIn('oa-ok', tool_m['content'])
+            finally:
+                b.close()
+
+            # 2. HTTP 429 triggers backoff retry + handoff
+            reqs.clear(); mode.update(kind='retry429', n=0)
+            b2 = Box(OPENAI_BASE_URL=base)
+            try:
+                r2 = b2.run('--driver', 'openai', '--model', 'test-r1', '-p', 'retry task')
+                assert_clean(r2.stderr)
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                self.assertIn('HTTP 429', r2.stderr)
+                self.assertIn('retrying in 1s', r2.stderr)
+                self.assertIsNone(reqs[0][0])  # no API key -> no Authorization header
+            finally:
+                b2.close()
+
+            # 3. Mid-turn handoff resets oa_msgs cleanly and continues in fresh window
+            reqs.clear(); mode.update(kind='mid_ho', n=0)
+            b3 = Box(OPENAI_BASE_URL=base)
+            try:
+                r3 = b3.run('--driver', 'openai', '--model', 'test-r1', '-p', 'long openai task')
+                assert_clean(r3.stderr)
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                self.assertIn('mid-turn; rotating window', r3.stderr)
+                self.assertEqual(len(reqs), 3)
+                # Request 2 is a fresh window (only 1 user message with New context window)
+                self.assertEqual(len(reqs[1][1]['messages']), 1)
+                self.assertIn('New context window for session', reqs[1][1]['messages'][0]['content'])
+            finally:
+                b3.close()
+
+            # 4. Missing --model / OPENAI_MODEL exits 1 immediately without retry
+            b4 = Box(OPENAI_BASE_URL=base)
+            try:
+                env = b4.env.copy(); env.pop('OPENAI_MODEL', None)
+                p4 = subprocess.run([MINAR, '--driver', 'openai', '-p', 'hi'], capture_output=True, text=True, env=env, cwd=b4.cwd, timeout=10)
+                self.assertEqual(p4.returncode, 1, p4.stderr)
+                self.assertIn('set --model or OPENAI_MODEL', p4.stderr)
+            finally:
+                b4.close()
+        finally:
+            srv.shutdown(); srv.server_close()
+
 
 if __name__ == '__main__':
     print('minar binary:', MINAR)
