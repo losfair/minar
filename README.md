@@ -32,10 +32,11 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 
 ## Use
 
-    minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume ID] [-p PROMPT]
+    minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT]
     minar call <tool> [arg...]
     minar --source | --version
 
+- `--resume [ID]`: with `ID`, resume that session in a fresh context window; without `ID`, list saved sessions (`id<TAB>title<TAB>cwd`, newest first).
 - `--source`: print the embedded comment-stripped, whitespace-compacted `minar.c`
   so the agent can inspect its own runtime on demand via `Bash` (0 context cost otherwise).
 - No `--model`: each agent's default model.
@@ -52,6 +53,10 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
     working on unblocked tasks and only pauses for human input when truly blocked
     (staying alive even in `-p` mode until the human replies and calls `done`, or
     stdin closes / Ctrl-C).
+  - `minar call title "<short title>"` — set the session title once the topic is
+    clear (collapsed to one line, <=30 chars, trailing `./。` stripped, updates
+    terminal title via OSC 0; at most 2 retitles after >=5 user messages, never
+    overwrites a manual `/title`).
   - `minar call handoff` — request a fresh context window on the next turn.
   - `minar call status` — query live host session/context/token state as JSON.
   - JSON `{...}`/`[...]` arguments are parsed automatically (plain text kept as string);
@@ -71,7 +76,8 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   and inline ANSI status prompt preserving native terminal scrollback):
   - `/handoff [prompt]` — next message (or the prompt given) opens a new context window
   - `/switch <driver> [model]` — same, on another agent
-  - `/status` — session, transcript, driver, ctx, limits, and cumulative token usage (input/cached/output)
+  - `/title [text]` — view or manually set the session title (locks out agent retitling)
+  - `/status` — session, title, cwd, transcript, driver, ctx, limits, and cumulative token usage (input/cached/output)
   - `/quit` (or Ctrl-D)
   - Any other `/...` input is rejected instead of forwarded to the agent.
 - Mid-turn steering: in an interactive terminal, type a message (or `/status`) and press Enter while a turn is running to steer the active agent (`claude` queued `user` frame, `codex` `turn/steer`, `agy` mid-turn `session/prompt`).
@@ -83,7 +89,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
     ~/.minar/digest.md               global memory, injected into each new window (8 KB hint, cut at 16 KB)
     ~/.minar/projects/<name>.md      per-project notes, only listed by name (hint over 24 KB)
     ~/.minar/skills/<name>/SKILL.md  global Agent Skills (listed by path on open; project-local .agents/skills/<name>/SKILL.md overrides; agent reads via Bash)
-    ~/.minar/sessions/<id>.jsonl     transcript: {"t":"meta|user|tool|assistant|host", ...}
+    ~/.minar/sessions/<id>.jsonl     transcript: {"t":"meta|user|tool|assistant|host|title", ...}
     ~/.minar/history                 interactive REPL line history (libedit)
 
 minar never writes the memory files; the agent maintains them with `Bash`.

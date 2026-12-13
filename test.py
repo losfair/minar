@@ -72,6 +72,13 @@ def claude():
             out({'type': 'result', 'subtype': 'success', 'is_error': False,
                  'usage': {'input_tokens': k, 'cache_creation_input_tokens': k * 2, 'cache_read_input_tokens': k * 4, 'output_tokens': 17},
                  'modelUsage': mu})
+        if 'SET_TITLE:' in t:
+            val = t.split('SET_TITLE:', 1)[1].split('\n', 1)[0]
+            rt = emit('title', val)
+            emit('done', 'ok')
+            delta(rt.stdout.strip())
+            fin()
+            continue
         if 'HOST_EVENTS' in t:
             r_st = emit('status')
             assert r_st.returncode == 0 and '"driver":"claude"' in r_st.stdout and '"cwd":' in r_st.stdout, r_st.stdout
@@ -1621,6 +1628,91 @@ class T(unittest.TestCase):
             self.assertEqual(p.returncode, 130, err)
         finally:
             b8.close()
+
+    def test_session_title(self):
+        # 1. Agent sets title (cleaning whitespace, trailing 。/., ESC/BEL), anti-churn rules, manual /title, --resume
+        b = Box()
+        try:
+            long_cjk = '一二三四五六七八九十' * 4  # 40 CJK chars -> truncated to 30
+            inp = (
+                'SET_TITLE:  修复\t登录超时。。。  \n'   # turn 1: first title -> "修复 登录超时"
+                '/status\n'
+                'SET_TITLE:修复 登录超时\n'               # turn 2: same title -> ok no-op
+                'SET_TITLE:换个标题\n'                     # turn 3: too soon (3 - 1 = 2 < 5) -> rejected
+                'turn4\n'
+                'turn5\n'
+                f'SET_TITLE:{long_cjk}\n'                 # turn 6: 6 - 1 = 5 >= 5 -> 1st change, 30 CJK chars
+                'turn7\nturn8\nturn9\nturn10\n'
+                'SET_TITLE:第二改\x1b]0;bad\x07题.\n'      # turn 11: 11 - 6 = 5 -> 2nd change, ESC/BEL stripped
+                'turn12\nturn13\nturn14\nturn15\n'
+                'SET_TITLE:第三改\n'                       # turn 16: change limit (2) reached -> rejected
+                '/handoff\n'
+                'after handoff\n'                         # new window header includes title
+                '/title 手动标题。\n'                      # manual override
+                'SET_TITLE:想覆盖手动\n'                   # rejected: user set this title
+                '/status\n'
+                '/quit\n'
+            )
+            r = b.run(stdin=inp)
+            assert_clean(r.stderr)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('title 修复 登录超时', r.stdout)
+            self.assertIn('too soon to retitle', r.stdout)
+            self.assertIn('"title":"' + ('一二三四五六七八九十' * 3) + '"', r.stdout)
+            self.assertNotIn('\x1b]0;bad', r.stdout)
+            self.assertIn('title change limit reached', r.stdout)
+            self.assertIn('user set this title', r.stdout)
+            self.assertIn('title 手动标题', r.stdout)
+            # Handoff window header carried the current title
+            p_ho = [p for p in b.prompts() if 'after handoff' in p][0]
+            self.assertIn('New context window for session', p_ho)
+            self.assertIn('("第二改 ]0;bad 题")', p_ho)
+
+            # 2. --resume restores manual title & blocks agent overwrite
+            sid = b.sessions()[0][:-6]
+            r2 = b.run('--resume', sid, stdin='/status\nSET_TITLE:重启后想改\n/quit\n')
+            assert_clean(r2.stderr)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn('title 手动标题', r2.stdout)
+            self.assertIn('user set this title', r2.stdout)
+        finally:
+            b.close()
+
+    def test_resume_list(self):
+        # `minar --resume` with no ID lists saved sessions newest-first as `id\ttitle\tcwd`
+        b = Box()
+        try:
+            r0 = b.run('--resume')
+            self.assertEqual(r0.returncode, 0, r0.stderr)
+            self.assertEqual(r0.stdout, '')
+
+            r1 = b.run(stdin='SET_TITLE:老会话标题\n/quit\n')
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            s1 = b.sessions()[0][:-6]
+            time.sleep(1.1)  # ensure distinct mtime (1s resolution)
+            r2 = b.run('-p', '第二个无标题任务')
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            sids = [s[:-6] for s in b.sessions()]
+            self.assertEqual(len(sids), 2)
+            s2 = [s for s in sids if s != s1][0]
+
+            r3 = b.run('--resume')
+            assert_clean(r3.stderr)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            lines = r3.stdout.splitlines()
+            self.assertEqual(lines, [
+                f'{s2}\t第二个无标题任务\t{b.cwd}',
+                f'{s1}\t老会话标题\t{b.cwd}',
+            ], lines)
+
+            # `minar --resume <id>` resumes cleanly with restored title in new window opening
+            r4 = b.run('--resume', s1, '-p', 'continue old')
+            assert_clean(r4.stderr)
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            p_cont = [p for p in b.prompts() if 'continue old' in p][0]
+            self.assertIn(f'New context window for session {s1} ("老会话标题")', p_cont)
+        finally:
+            b.close()
 
 
 if __name__ == '__main__':

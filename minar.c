@@ -192,7 +192,8 @@ static const Driver *drv;
 static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
 static int last_exit, turn_tools, host_fd = -1, turn_ev, want_handoff;
-static char *sess_id, *sess_path, *digest_path, *proj_dir, *skills_dir, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
+static int title_manual, title_changes, title_turn, user_turns;
+static char *sess_id, *sess_path, *sess_title, *digest_path, *proj_dir, *skills_dir, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
 #ifdef MINAR_HAS_SOURCE
 static const unsigned char minar_src[] = {
 #include "minar_source.inc"
@@ -408,16 +409,19 @@ static char *opening(const char *msg) {
     }
     free(dg);
 
-    Buf src_hint = {0};
+    Buf src_hint = {0}, t_hint = {0};
 #ifdef MINAR_HAS_SOURCE
     buf_fmt(&src_hint, " Source: `%s --source`.", self_bin);
 #endif
-    buf_fmt(&o, "[minar] %s %s. Transcript: %s (JSONL: meta|user|tool|assistant|host; sessions in ~/.minar/sessions/).%s\n"
+    if (sess_title) buf_fmt(&t_hint, " (\"%s\")", sess_title);
+    buf_fmt(&o, "[minar] %s %s%s. Transcript: %s (JSONL: meta|user|tool|assistant|host|title; sessions in ~/.minar/sessions/).%s\n"
             "Tools: Bash, WebSearch. Memory: %s (<=8 KB), ~/.minar/projects/<name>.md (<=24 KB, on demand); update in place, no progress logs. %s\n"
             "Host calls (via Bash): `%s call done \"<evidence>\"` (all requested work finished & verified), "
             "`%s call need_human \"<question>\"` (blocked on a real decision; non-blocking, continue unblocked work), "
-            "`%s call handoff`, `%s call status`, or `%s call <tool> [arg]`.\n%s%s%s---\n",
-            need_opening == 1 ? "Session" : "New context window for session", sess_id, sess_path,
+            "`%s call title \"<short title>\"` (name the session once topic is clear, <=30 chars, in user's language; what the whole session is for, never the current step), "
+            "`%s call handoff`, `%s call status`.\n%s%s%s---\n",
+            need_opening == 1 ? "Session" : "New context window for session", sess_id,
+            t_hint.p ? t_hint.p : "", sess_path,
             src_hint.p ? src_hint.p : "", digest_path,
             need_opening == 1
                 ? "Search transcripts via Bash (tail/rg)."
@@ -425,7 +429,7 @@ static char *opening(const char *msg) {
             self_bin, self_bin, self_bin, self_bin, self_bin,
             proj.p ? proj.p : "", skb.p ? skb.p : "", mem.p ? mem.p : "");
     buf_add(&o, msg, strlen(msg));
-    free(src_hint.p), free(proj.p), free(skb.p), free(mem.p);
+    free(src_hint.p), free(t_hint.p), free(proj.p), free(skb.p), free(mem.p);
     char *clean = utf8_clean(o.p);
     free(o.p);
     return clean;
@@ -584,6 +588,7 @@ static void handle_steer(char *l) {
     char *cl = utf8_clean(l);
     add_history(cl);
     logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cl));
+    user_turns++;
     note("steered: %s", cl);
     steered = 1;
     if (turn_ev == EV_NEED_HUMAN || turn_ev == EV_DONE) turn_ev = EV_NONE;
@@ -654,20 +659,85 @@ static char *sock_recv(int fd, int timeout_s, int check_intr) {
     return b.p;
 }
 
+static void set_term_title(void) {
+    if (ansi && sess_title) { fprintf(stderr, "\033]0;minar: %s\007", sess_title); fflush(stderr); }
+}
+
+static char *clean_title(const char *s) {
+    char *u = utf8_clean(s ? s : "");
+    Buf b = {0};
+    int sp = 0;
+    for (const unsigned char *p = (const unsigned char *)u; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7f) sp = b.n > 0;
+        else {
+            if (sp) { buf_add(&b, " ", 1); sp = 0; }
+            buf_add(&b, (const char *)p, 1);
+        }
+    }
+    free(u);
+    while (b.n) {
+        if (b.p[b.n - 1] == ' ' || b.p[b.n - 1] == '.') b.n--;
+        else if (b.n >= 3 && !memcmp(b.p + b.n - 3, "\xe3\x80\x82", 3)) b.n -= 3;
+        else break;
+    }
+    size_t cp = 0, cut = b.n;
+    for (size_t i = 0; i < b.n; i++)
+        if (((unsigned char)b.p[i] & 0xC0) != 0x80 && ++cp > 30) { cut = i; break; }
+    while (cut && b.p[cut - 1] == ' ') cut--;
+    if (!b.p) return strdup("");
+    b.p[cut] = 0;
+    return b.p;
+}
+
+/* Apply a session title (manual=0: agent, monoid rules; manual=1: user override).
+ * Returns 1 if changed, 0 if unchanged, -1 if rejected (*err set). */
+static int apply_title(const char *raw, int manual, const char **err) {
+    char *t = clean_title(raw);
+    if (!*t) { free(t); *err = "title requires text"; return -1; }
+    if (!manual) {
+        if (title_manual) { free(t); *err = "user set this title"; return -1; }
+        if (sess_title && eq(sess_title, t)) { free(t); return 0; }
+        if (sess_title) {
+            if (title_changes >= 2) { free(t); *err = "title change limit reached"; return -1; }
+            if (user_turns - title_turn < 5) {
+                free(t);
+                *err = "too soon to retitle; change only when the topic moved on";
+                return -1;
+            }
+            title_changes++;
+        }
+    } else title_manual = 1;
+    free(sess_title);
+    sess_title = t;
+    title_turn = user_turns;
+    set_term_title();
+    return 1;
+}
+
 static json_t *host_dispatch(json_t *req) {
     const char *tool = jps(req, "tool");
     json_t *arg = json_object_get(req, "arg");
     const char *tx = json_string_value(arg);
     if (!tool || !*tool) return json_pack("{s:b,s:s}", "ok", 0, "error", "missing tool");
     if (eq(tool, "status"))
-        return json_pack("{s:b,s:s,s:s,s:s,s:s,s:s,s:s?,s:I,s:I,s:I,s:{s:I,s:I,s:I}}",
-                         "ok", 1, "tool", "status", "session", sess_id, "cwd", ccwd,
-                         "transcript", sess_path, "driver", drv->name, "model", model,
+        return json_pack("{s:b,s:s,s:s,s:s?,s:s,s:s,s:s,s:s?,s:I,s:I,s:I,s:{s:I,s:I,s:I}}",
+                         "ok", 1, "tool", "status", "session", sess_id, "title", sess_title,
+                         "cwd", ccwd, "transcript", sess_path, "driver", drv->name, "model", model,
                          "ctx", (json_int_t)ctx, "window", (json_int_t)win,
                          "handoff_at", (json_int_t)limit(),
                          "tokens", "input", (json_int_t)(base_in + win_in),
                          "cached", (json_int_t)(base_cached + win_cached),
                          "output", (json_int_t)(base_out + win_out));
+    if (eq(tool, "title")) {
+        const char *err = NULL;
+        int rc = apply_title(tx ? tx : "", 0, &err);
+        if (rc < 0) return json_pack("{s:b,s:s}", "ok", 0, "error", err);
+        if (rc > 0) {
+            logj(json_pack("{s:s,s:I,s:s,s:s}", "t", "host", "ts", now(), "tool", "title", "arg", sess_title));
+            note("title: %s", sess_title);
+        }
+        return json_pack("{s:b,s:s,s:s}", "ok", 1, "tool", "title", "title", sess_title);
+    }
     if (!eq(tool, "done") && !eq(tool, "need_human") && !eq(tool, "handoff"))
         return json_pack("{s:b,s:s}", "ok", 0, "error", "unknown tool");
     if (eq(tool, "need_human") && (!arg || (tx && !*tx)))
@@ -1218,7 +1288,7 @@ static int turn(const char *msg) {
         next = NULL;
         if (!body) {
             body = strdup(cmsg);
-            if (!logged) { logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cmsg)); logged = 1; }
+            if (!logged) { logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cmsg)); logged = 1; user_turns++; }
         }
         char *full = need_opening ? opening(body) : strdup(body);
         free(body);
@@ -1295,8 +1365,10 @@ retry_check:
 
 static void status(void) {
     ui_mode(UI_IDLE);
-    printf("session %s\ncwd %s\ntranscript %s\ndriver %s model %s pid %d\n",
-           sess_id, ccwd, sess_path, drv->name, model ? model : "(default)", (int)ch.pid);
+    printf("session %s\n", sess_id);
+    if (sess_title) printf("title %s\n", sess_title);
+    printf("cwd %s\ntranscript %s\ndriver %s model %s pid %d\n",
+           ccwd, sess_path, drv->name, model ? model : "(default)", (int)ch.pid);
     if (handoff_at < 1.0 && !win)
         printf("ctx %lld handoff at %.0f%% window (pending)\n", ctx, handoff_at * 100.0);
     else
@@ -1307,10 +1379,10 @@ static void status(void) {
 }
 
 static void usage(void) {
-    fputs("usage: minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume ID] [-p PROMPT]\n"
+    fputs("usage: minar [--driver claude|codex|agy] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT]\n"
           "       minar call <tool> [arg...]\n"
           "       minar --source | --version\n"
-          "REPL: /handoff [prompt]  /switch <driver> [model]  /status  /quit\n", stderr);
+          "REPL: /handoff [prompt]  /switch <driver> [model]  /title [text]  /status  /quit\n", stderr);
     exit(2);
 }
 
@@ -1373,12 +1445,12 @@ static char *read_line(int stop_on_intr) {
 
 static int comp_mode;             /* 1: /commands, 2: drivers */
 static char *comp_gen(const char *t, int state) {
-    static const char *const cmds[] = {"/handoff", "/switch", "/status", "/quit"};
+    static const char *const cmds[] = {"/handoff", "/switch", "/title", "/status", "/quit"};
     static const char *const drvs[] = {"claude", "codex", "agy"};
     static size_t idx;
     if (!state) idx = 0;
     const char *const *list = comp_mode == 2 ? drvs : cmds;
-    size_t lim = comp_mode == 2 ? 3 : 4, n = strlen(t);
+    size_t lim = comp_mode == 2 ? 3 : 5, n = strlen(t);
     while (idx < lim) { const char *s = list[idx++]; if (!strncmp(s, t, n)) return strdup(s); }
     return NULL;
 }
@@ -1389,6 +1461,109 @@ static char **complete(const char *t, int start, int end) {
     else return NULL;
     rl_attempted_completion_over = 1;
     return rl_completion_matches(t, comp_gen);
+}
+
+static void resume_load_state(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    Rd rd = {.fd = fd};
+    char *l;
+    while (rd_line(&rd, &l) > 0) {
+        json_t *j = json_loads(l, 0, NULL);
+        if (!j) continue;
+        const char *t = jps(j, "t");
+        if (eq(t, "user")) user_turns++;
+        else if (eq(t, "title")) {
+            const char *s = jps(j, "title");
+            if (s && *s) { free(sess_title); sess_title = strdup(s); title_manual = 1; title_turn = user_turns; }
+        } else if (eq(t, "host") && eq(jps(j, "tool"), "title")) {
+            const char *s = jps(j, "arg");
+            if (s && *s && !title_manual) {
+                if (sess_title && !eq(sess_title, s)) title_changes++;
+                free(sess_title);
+                sess_title = strdup(s);
+                title_turn = user_turns;
+            }
+        }
+        json_decref(j);
+    }
+    free(rd.b);
+    close(fd);
+    set_term_title();
+}
+
+typedef struct { char *id, *label, *scwd; time_t mt; } SessEntry;
+
+static int cmp_sess(const void *a, const void *b) {
+    const SessEntry *x = a, *y = b;
+    if (x->mt != y->mt) return x->mt < y->mt ? 1 : -1;
+    return strcmp(y->id, x->id);
+}
+
+static void session_preview(const char *path, char **label_out, char **cwd_out) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    Rd rd = {.fd = fd};
+    char *l, *title = NULL, *first = NULL, *scwd = NULL;
+    while (rd_line(&rd, &l) > 0) {
+        json_t *j = json_loads(l, 0, NULL);
+        if (!j) continue;
+        const char *t = jps(j, "t");
+        if (eq(t, "meta")) {
+            const char *c = jps(j, "cwd");
+            if (c && *c) { free(scwd); scwd = strdup(c); }
+        } else if (eq(t, "user") && !first) {
+            const char *u = jps(j, "text");
+            if (u && *u) first = clean_title(u);
+        } else if (eq(t, "title")) {
+            const char *s = jps(j, "title");
+            if (s && *s) { free(title); title = strdup(s); }
+        } else if (eq(t, "host") && eq(jps(j, "tool"), "title")) {
+            const char *s = jps(j, "arg");
+            if (s && *s) { free(title); title = strdup(s); }
+        }
+        json_decref(j);
+    }
+    free(rd.b);
+    close(fd);
+    *label_out = title ? title : first;
+    if (title) free(first);
+    *cwd_out = scwd;
+}
+
+static int list_sessions(const char *sdir) {
+    DIR *d = opendir(sdir);
+    if (!d) return 0;
+    SessEntry *es = NULL;
+    size_t n = 0, cap = 0;
+    for (struct dirent *e; (e = readdir(d)); ) {
+        size_t nl = strlen(e->d_name);
+        if (nl <= 6 || strcmp(e->d_name + nl - 6, ".jsonl")) continue;
+        char *p = cat(sdir, e->d_name);
+        struct stat st;
+        int ok = !stat(p, &st) && S_ISREG(st.st_mode);
+        free(p);
+        if (!ok) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 32; es = realloc(es, cap * sizeof *es); }
+        es[n].id = strndup(e->d_name, nl - 6);
+        es[n].label = es[n].scwd = NULL;
+        es[n].mt = st.st_mtime;
+        n++;
+    }
+    closedir(d);
+    qsort(es, n, sizeof *es, cmp_sess);
+    for (size_t i = 0; i < n; i++) {
+        Buf p = {0};
+        buf_fmt(&p, "%s%s.jsonl", sdir, es[i].id);
+        session_preview(p.p, &es[i].label, &es[i].scwd);
+        free(p.p);
+        printf("%s\t%s\t%s\n", es[i].id,
+               (es[i].label && *es[i].label) ? es[i].label : "(untitled)",
+               es[i].scwd ? es[i].scwd : "");
+        free(es[i].id), free(es[i].label), free(es[i].scwd);
+    }
+    free(es);
+    return 0;
 }
 
 static int dispatch(char *l) {
@@ -1406,9 +1581,20 @@ static int dispatch(char *l) {
         free(model);
         drv = nd, model = m ? utf8_clean(m) : NULL;
         note("switched to %s%s%s", drv->name, model ? " " : "", model ? model : "");
+    } else if (!strncmp(l, "/title", 6) && (!l[6] || l[6] == ' ')) {
+        char *rest = l + 6 + strspn(l + 6, " \t");
+        if (!*rest) note("title: %s", sess_title ? sess_title : "(untitled)");
+        else {
+            const char *err = NULL;
+            if (apply_title(rest, 1, &err) < 0) note("%s", err);
+            else {
+                logj(json_pack("{s:s,s:I,s:s,s:b}", "t", "title", "ts", now(), "title", sess_title, "manual", 1));
+                note("title: %s", sess_title);
+            }
+        }
     } else if (eq(l, "/status")) status();
     else if (l[0] == '/')
-        note("unknown command: %.*s (/handoff, /switch, /status, /quit)", (int)strcspn(l, " \t"), l);
+        note("unknown command: %.*s (/handoff, /switch, /title, /status, /quit)", (int)strcspn(l, " \t"), l);
     else turn(l);
     return 0;
 }
@@ -1424,9 +1610,12 @@ int main(int argc, char **argv) {
     else if (!(argc > 0 && argv[0] && realpath(argv[0], self_bin)))
         snprintf(self_bin, sizeof self_bin, "%s", argc > 0 && argv[0] ? argv[0] : "minar");
     const char *prompt = NULL, *resume = NULL, *home = getenv("HOME");
+    int list_sess = 0;
     drv = &drivers[0];
     for (int i = 1; i < argc; i++) {
-        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+        const char *a = argv[i];
+        if (eq(a, "--resume") && (i + 1 >= argc || argv[i + 1][0] == '-')) { list_sess = 1; continue; }
+        const char *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!v) usage();
         i++;
         if (eq(a, "--driver")) { if (!(drv = find_driver(v))) usage(); }
@@ -1437,6 +1626,12 @@ int main(int argc, char **argv) {
         else usage();
     }
     if (!home) { fputs("minar: HOME is not set\n", stderr); return 2; }
+    if (list_sess) {
+        char *sdir = cat(home, "/.minar/sessions/");
+        int r = list_sessions(sdir);
+        free(sdir);
+        return r;
+    }
     setenv("DISABLE_AUTO_COMPACT", "1", 0);
     setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "1000000", 0);
     if (geteuid() == 0) setenv("IS_SANDBOX", "1", 0);
@@ -1466,6 +1661,7 @@ int main(int argc, char **argv) {
         if (!f) { fprintf(stderr, "minar: no session %s\n", sess_path); return 1; }
         if (!fseek(f, -1, SEEK_END) && fgetc(f) != '\n') { fseek(f, 0, SEEK_END); fputc('\n', f); }
         fclose(f);
+        resume_load_state(sess_path);
     }
 
     struct sigaction sa = {0};
