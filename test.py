@@ -381,7 +381,7 @@ class Box:
 
     def __init__(self, **env):
         self.tmp = tempfile.TemporaryDirectory()
-        d = self.tmp.name
+        d = os.path.realpath(self.tmp.name)
         self.home, bindir, self.log = os.path.join(d, 'home'), os.path.join(d, 'bin'), os.path.join(d, 'fake.log')
         self.cwd = os.path.join(d, 'work')
         for p in (self.home, bindir, self.cwd): os.makedirs(p)
@@ -411,12 +411,13 @@ class Box:
         with open(self.log) as f: evs = [json.loads(l) for l in f]
         return [e for e in evs if all(e.get(k) == v for k, v in match.items())]
 
-    def wait_ev(self, n=1, timeout=20, **match):
+    def wait_ev(self, n=1, timeout=20, pump=None, **match):
         end = time.time() + timeout
         while time.time() < end:
+            if pump: pump()
             if len(self.events(**match)) >= n: return
             time.sleep(0.02)
-        raise AssertionError('timeout waiting for %r' % match)
+        raise AssertionError('timeout waiting for %r (events=%r)' % (match, self.events()))
 
     def starts(self): return self.events(ev='start')
 
@@ -1006,8 +1007,9 @@ class T(unittest.TestCase):
                     return wait_for is None or wait_for in buf
                 try:
                     self.assertTrue(drain(('[' + drv + ']').encode()), buf.decode('utf-8', 'replace'))
+                    time.sleep(0.1); drain(timeout=0.05)
                     os.write(master, b'STEER task\r')
-                    b.wait_ev(ev='waiting')
+                    b.wait_ev(ev='waiting', pump=lambda: drain(timeout=0.02))
                     # Type a mid-turn steering message while the agent is blocked
                     os.write(master, b'pivot now\r')
                     self.assertTrue(drain(b'-> pivot now'), buf.decode('utf-8', 'replace'))
@@ -1122,8 +1124,9 @@ class T(unittest.TestCase):
             return wait_for is None or wait_for in buf
         try:
             self.assertTrue(drain(b'[claude]'), buf.decode('utf-8', 'replace'))
+            time.sleep(0.1); drain(timeout=0.05)
             os.write(master, b'SLOW\r')
-            self.b.wait_ev(ev='waiting')
+            self.b.wait_ev(ev='waiting', pump=lambda: drain(timeout=0.02))
             proc.send_signal(signal.SIGINT)
             self.assertTrue(drain(b'interrupting'), buf.decode('utf-8', 'replace'))
             time.sleep(0.3)
@@ -1246,8 +1249,9 @@ class T(unittest.TestCase):
                 return needle is None or needle in buf
             try:
                 self.assertTrue(drain(('[' + drv + ']').encode()))
+                time.sleep(0.1); drain(timeout=0.05)
                 os.write(master, (first_msg + '\r').encode())
-                b.wait_ev(ev='waiting')
+                b.wait_ev(ev='waiting', pump=lambda: drain(timeout=0.02))
                 os.write(master, (steer_msg + '\r').encode())
                 self.assertTrue(drain(wait_for), buf.decode('utf-8', 'replace'))
                 time.sleep(0.15)
@@ -1459,10 +1463,11 @@ class T(unittest.TestCase):
             return needle is None or needle in buf
         try:
             self.assertTrue(drain(b'[codex]'))
+            time.sleep(0.1); drain(timeout=0.05)
             os.write(master, b'STEERQUEUE task\r')
-            b7.wait_ev(ev='waiting')
+            b7.wait_ev(ev='waiting', pump=lambda: drain(timeout=0.02))
             os.write(master, b'steer-A\r')
-            b7.wait_ev(ev='steer_got')
+            b7.wait_ev(ev='steer_got', pump=lambda: drain(timeout=0.02))
             os.write(master, b'steer-B\r')
             self.assertTrue(drain(b'both:steer-A|steer-B'), buf.decode('utf-8', 'replace'))
             time.sleep(0.15)
@@ -1499,8 +1504,9 @@ class T(unittest.TestCase):
             return needle is None or needle in buf
         try:
             self.assertTrue(drain9(b'[codex]'))
+            time.sleep(0.1); drain9(timeout=0.05)
             os.write(master, b'STEER_HOTLOOP task\r')
-            b9.wait_ev(ev='waiting')
+            b9.wait_ev(ev='waiting', pump=lambda: drain9(timeout=0.02))
             os.write(master, b'please-steer\r')
             self.assertTrue(drain9(b'fallback:please-steer'), buf.decode('utf-8', 'replace'))
             time.sleep(0.15)

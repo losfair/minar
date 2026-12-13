@@ -67,13 +67,18 @@ jobs:
           tag="v${ym}.${n}"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
-      - name: Install deps & build (Linux)
+      - name: Build static musl binary (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libjansson-dev libedit-dev
-          make minar LDLIBS="-Wl,-Bstatic -ljansson -Wl,-Bdynamic -ledit"
-          strip minar
-          ./minar --source > /dev/null
+          docker run --rm -v "$PWD:/src" -w /src alpine:3.21 sh -euxc '
+            apk add --no-cache gcc musl-dev make python3 jansson-dev jansson-static libedit-dev libedit-static ncurses-dev ncurses-static file
+            make minar LDFLAGS="-static" LDLIBS="-ljansson -ledit -lncursesw"
+            strip minar
+            file minar
+            file minar | grep -q "statically linked"
+            ./minar --source > /dev/null
+            python3 test.py ./minar
+          '
 
       - name: Install deps & build (macOS)
         if: runner.os == 'macOS'
