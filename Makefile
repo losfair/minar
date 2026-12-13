@@ -2,6 +2,7 @@ CC ?= cc
 CPPFLAGS ?=
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 LDFLAGS ?=
+LDLIBS ?= -ljansson -ledit
 ASAN_CFLAGS = -std=c11 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror
 .DEFAULT_GOAL := minar
 
@@ -57,10 +58,10 @@ minar_source.inc: minar.c Makefile
 	@python3 -c "$$EMBED_PY"
 
 minar: minar.c minar_source.inc
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DMINAR_HAS_SOURCE $(LDFLAGS) -o $@ minar.c -ljansson -ledit
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DMINAR_HAS_SOURCE $(LDFLAGS) -o $@ minar.c $(LDLIBS)
 
 minar-asan: minar.c minar_source.inc
-	$(CC) $(CPPFLAGS) $(ASAN_CFLAGS) -DMINAR_HAS_SOURCE $(LDFLAGS) -o $@ minar.c -ljansson -ledit
+	$(CC) $(CPPFLAGS) $(ASAN_CFLAGS) -DMINAR_HAS_SOURCE $(LDFLAGS) -o $@ minar.c $(LDLIBS)
 
 test: minar minar-asan
 	python3 test.py ./minar

@@ -1,0 +1,136 @@
+name: CI & Release
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-plain:
+    name: Test (plain + --source)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build deps
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libjansson-dev libedit-dev
+      - name: Build and test
+        run: |
+          make minar
+          python3 test.py ./minar
+          ./minar --source | cc -std=c11 -O2 -Wall -Wextra -Werror -x c - -o /tmp/minar-src -ljansson -ledit
+          rm -f /tmp/minar-src
+
+  test-asan:
+    name: Test (ASan + UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build deps
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libjansson-dev libedit-dev
+      - name: Build and test
+        run: |
+          make minar-asan
+          python3 test.py ./minar-asan
+
+  build-release:
+    name: Build (${{ matrix.target }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test-plain, test-asan]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+          - target: macos-aarch64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute version
+        id: ver
+        run: |
+          n=$(git rev-list --count HEAD)
+          ym=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m HEAD)
+          tag="v${ym}.${n}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Install deps & build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libjansson-dev libedit-dev
+          make minar LDLIBS="-Wl,-Bstatic -ljansson -Wl,-Bdynamic -ledit"
+          strip minar
+          ./minar --source > /dev/null
+
+      - name: Install deps & build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install jansson
+          JPREFIX=$(brew --prefix jansson)
+          make minar CPPFLAGS="-I${JPREFIX}/include" LDLIBS="${JPREFIX}/lib/libjansson.a -ledit"
+          strip minar
+          python3 test.py ./minar
+
+      - name: Package tarball
+        run: |
+          name="minar-${{ steps.ver.outputs.tag }}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp minar README.md LICENSE "dist/${name}/"
+          tar -C dist -czf "${name}.tar.gz" "${name}"
+          ls -lh "${name}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: minar-*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(git rev-list --count HEAD)
+          ym=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m HEAD)
+          tag="v${ym}.${n}"
+          cd artifacts
+          sha256sum minar-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" minar-*.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" minar-*.tar.gz SHA256SUMS.txt \
+              --title "$tag" \
+              --target "$GITHUB_SHA" \
+              --generate-notes
+          fi

@@ -1,6 +1,9 @@
 /* minar: a minimal agent runtime driving claude / codex / agy as one resident
  * child per context window. C11 + POSIX + jansson + libedit.
  * cc -std=c11 -O2 -Wall -Wextra -o minar minar.c -ljansson -ledit */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _XOPEN_SOURCE 700
 #include <dirent.h>
 #include <editline/readline.h>
