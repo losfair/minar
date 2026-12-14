@@ -51,18 +51,24 @@ static void buf_add(Buf *b, const char *s, size_t n) {
     memcpy(b->p + b->n, s, n);
     b->p[b->n += n] = 0;
 }
-static void buf_fmt(Buf *b, const char *fmt, ...) {
-    va_list ap;
+static void buf_vfmt(Buf *b, const char *fmt, va_list ap) {
     for (size_t want = 256;;) {
         buf_grow(b, want);
-        va_start(ap, fmt);
-        int k = vsnprintf(b->p + b->n, b->cap - b->n, fmt, ap);
-        va_end(ap);
+        va_list aq;
+        va_copy(aq, ap);
+        int k = vsnprintf(b->p + b->n, b->cap - b->n, fmt, aq);
+        va_end(aq);
         if (k < 0) return;
         size_t n = (size_t)k;
         if (n < b->cap - b->n) { b->n += n; return; }
         want = n;
     }
+}
+static void buf_fmt(Buf *b, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    buf_vfmt(b, fmt, ap);
+    va_end(ap);
 }
 static char *cat(const char *a, const char *b) { Buf r = {0}; buf_fmt(&r, "%s%s", a, b); return r.p; }
 static char *trim(char *s) {
@@ -75,6 +81,9 @@ static char *trim(char *s) {
 /* O(n) raw-fd line reader shared by child stdout, mid-turn stdin, and piped REPL. */
 typedef struct { int fd; char *b; size_t len, off, scan, cap; } Rd;
 
+static int rd_has_line(Rd *r) {
+    return r->b && r->len > r->off && memchr(r->b + r->off, '\n', r->len - r->off) != NULL;
+}
 static int rd_pop(Rd *r, char **out) {
     if (r->scan < r->off) r->scan = r->off;
     char *nl = r->len > r->scan ? memchr(r->b + r->scan, '\n', r->len - r->scan) : NULL;
@@ -195,7 +204,7 @@ static char *model;               /* NULL: let the agent pick its default */
 static double handoff_at = 0.75;
 static int last_exit, turn_tools, turn_posted, host_fd = -1, lock_fd = -1, turn_ev, want_handoff;
 static int title_manual, title_changes, title_turn, user_turns;
-static char *sess_id, *sess_path, *sess_title, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
+static char *sess_id, *sess_path, *sess_title, *turn_detail, *hist_path, *ccwd, cwd[4096], self_bin[4096], sock_path[108];
 static json_t *oa_msgs;
 #ifdef MINAR_HAS_SOURCE
 static const unsigned char minar_src[] = {
@@ -212,13 +221,16 @@ static struct {
 static long long ctx, win, base_in, base_cached, base_out, win_in, win_cached, win_out;
 static int need_opening;          /* 1: fresh session, 2: new context window */
 static volatile sig_atomic_t intr, ch_pgid;
-static int intr_seen, in_turn, mid_ho, steered, ansi, can_steer, steer_eof, one_shot;
+static int intr_seen, in_turn, turn_busy, mid_ho, steered, ansi, can_steer, steer_eof, one_shot, rpc_mode;
 static int ui_st = UI_IDLE, ui_nl = 1;
 static Buf text;
 static Rd steer_rd = {.fd = 0};
 static struct { char *id, *name, *in; } slot[SLOTS];
 static void status(void);
 static char *read_line(int stop_on_intr);
+static void rpc_ev(json_t *p);
+static void rpc_handle(char *l);
+static int want_stdin(void) { return can_steer && !steer_eof && (rpc_mode || !intr_seen); }
 
 static int eq(const char *a, const char *b) { return a && !strcmp(a, b); }
 static json_t *jp(json_t *j, const char *path) {
@@ -241,7 +253,7 @@ static long long jint(json_t *j, const char *p) {
 static json_int_t now(void) { return (json_int_t)time(NULL); }
 
 static void ui_mode(int m) {
-    if (ui_st == m) return;
+    if (rpc_mode || ui_st == m) return;
     if (ui_st == UI_WAIT && ansi) { fputs("\r\033[K", stderr); fflush(stderr); }
     else if (ui_st == UI_THINK) {
         if (ansi) fputs("\033[0m", stderr);
@@ -257,6 +269,16 @@ static void break_text(void) {
 }
 static void note(const char *fmt, ...) {
     va_list ap;
+    if (rpc_mode) {
+        Buf b = {0};
+        va_start(ap, fmt);
+        buf_vfmt(&b, fmt, ap);
+        va_end(ap);
+        char *cb = utf8_clean(b.p ? b.p : "");
+        rpc_ev(json_pack("{s:s,s:s}", "type", "note", "text", cb));
+        free(cb), free(b.p);
+        return;
+    }
     ui_mode(UI_IDLE);
     if (ansi) fputs(DIM, stderr);
     fputs("[minar] ", stderr);
@@ -269,10 +291,29 @@ static void note(const char *fmt, ...) {
 static void say_think(const char *s) {
     if (!s || !*s) return;
     break_text();
+    if (rpc_mode) {
+        char *cs = utf8_clean(s);
+        rpc_ev(json_pack("{s:s,s:s}", "type", "think", "text", cs));
+        free(cs);
+        return;
+    }
     ui_mode(UI_THINK);
     fputs(s, stderr);
     fflush(stderr);
     ui_nl = s[strlen(s) - 1] == '\n';
+}
+static void emit_post(const char *msg) {
+    if (rpc_mode) { rpc_ev(json_pack("{s:s,s:s}", "type", "post", "text", msg)); return; }
+    ui_mode(UI_IDLE);
+    if (ansi) { fputc('\n', stderr); fflush(stderr); }
+    fputs(msg, stdout);
+    if (msg[strlen(msg) - 1] != '\n') putchar('\n');
+    fflush(stdout);
+    if (ansi) { fputc('\n', stderr); fflush(stderr); }
+}
+static void emit_title(const char *t, int manual) {
+    if (rpc_mode) rpc_ev(json_pack("{s:s,s:s,s:b}", "type", "title", "title", t, "manual", manual));
+    else note("title: %s", t);
 }
 static void add_text(const char *s) { if (s) buf_add(&text, s, strlen(s)); }
 static void add_block(const char *s) { if (s && *s) { break_text(); add_text(s); } }
@@ -292,8 +333,14 @@ static void logj(json_t *o) {
 
 static void show_tool(const char *name, const char *in) {
     char *ci = utf8_clean(in);
-    size_t n = strcspn(ci, "\n");
     break_text();
+    if (rpc_mode) {
+        char *cn = utf8_clean(name);
+        rpc_ev(json_pack("{s:s,s:s,s:s}", "type", "tool_start", "name", cn, "input", ci));
+        free(cn), free(ci);
+        return;
+    }
+    size_t n = strcspn(ci, "\n");
     ui_mode(UI_IDLE);
     if (n > 120) { n = 120; while (n && ((unsigned char)ci[n] & 0xC0) == 0x80) n--; }
     const char *dot = MB_CUR_MAX > 1 ? "·" : "*";
@@ -309,6 +356,11 @@ static void log_tool(const char *name, const char *in, const char *out, int done
     break_text();
     ui_mode(UI_IDLE);
     logj(json_pack("{s:s,s:I,s:s,s:s,s:s}", "t", "tool", "ts", now(), "name", name, "in", ci, "out", o));
+    if (rpc_mode) {
+        char *cn = utf8_clean(name);
+        rpc_ev(json_pack("{s:s,s:s,s:s,s:s}", "type", "tool_end", "name", cn, "input", ci, "output", o));
+        free(cn);
+    }
     if (done) turn_tools++;
     free(ci), free(o);
 }
@@ -474,6 +526,11 @@ static struct timespec mono_after(int sec) {
     return t;
 }
 
+static int rpc_peer_gone(void) {
+    struct pollfd p = {1, 0, 0};
+    return poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLHUP));
+}
+
 /* Race-free SIGINT-aware pselect: end == NULL waits for I/O; non-NULL caps wait. */
 static int pselect_intr(int want_child, int want_stdin, const struct timespec *end) {
     struct timespec now_ts, rem;
@@ -489,7 +546,17 @@ static int pselect_intr(int want_child, int want_stdin, const struct timespec *e
             sigprocmask(SIG_BLOCK, &blk, &old);
             continue;
         }
-        struct timespec *tp = NULL;
+        if (rpc_mode && rpc_peer_gone()) {
+            sigprocmask(SIG_SETMASK, &old, NULL);
+            intr_seen = 1;
+            if (ch.pid) kill(-ch.pid, SIGTERM);
+            return -1;
+        }
+        if (want_stdin && rpc_mode && rd_has_line(&steer_rd)) {
+            sigprocmask(SIG_SETMASK, &old, NULL);
+            return 2;
+        }
+        struct timespec *tp = NULL, peer_tv = {1, 0};
         if (end && !intr_seen) {
             clock_gettime(CLOCK_MONOTONIC, &now_ts);
             if (now_ts.tv_sec > end->tv_sec || (now_ts.tv_sec == end->tv_sec && now_ts.tv_nsec >= end->tv_nsec)) {
@@ -501,6 +568,7 @@ static int pselect_intr(int want_child, int want_stdin, const struct timespec *e
             if (rem.tv_nsec < 0) { rem.tv_sec--; rem.tv_nsec += 1000000000L; }
             tp = &rem;
         }
+        if (rpc_mode && steer_eof && (!tp || tp->tv_sec >= 1)) tp = &peer_tv;
         fd_set rfds;
         FD_ZERO(&rfds);
         int nfds = 0;
@@ -513,12 +581,26 @@ static int pselect_intr(int want_child, int want_stdin, const struct timespec *e
             sigprocmask(SIG_SETMASK, &old, NULL);
             return -1;
         }
+        if (pr == 0 && tp == &peer_tv) continue;
         int mask = (want_child && FD_ISSET(ch.rd.fd, &rfds) ? 1 : 0)
                  | (want_stdin && FD_ISSET(0, &rfds) ? 2 : 0)
                  | (in_turn && host_fd >= 0 && FD_ISSET(host_fd, &rfds) ? 4 : 0);
         sigprocmask(SIG_SETMASK, &old, NULL);
         return mask;
     }
+}
+
+static void do_steer(const char *l) {
+    char *cl = utf8_clean(l);
+    if (!rpc_mode) add_history(cl);
+    logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cl));
+    user_turns++;
+    note("steered: %s", cl);
+    steered = 1;
+    turn_posted = 0;
+    if (turn_ev == EV_NEED_HUMAN || turn_ev == EV_DONE) { turn_ev = EV_NONE; free(turn_detail); turn_detail = NULL; }
+    if (!mid_ho) drv->steer(cl);
+    free(cl);
 }
 
 static void handle_steer(char *l) {
@@ -530,19 +612,20 @@ static void handle_steer(char *l) {
         note("only /status allowed mid-turn (finish or Ctrl-C before %.*s)", (int)strcspn(l, " \t"), l);
         return;
     }
-    char *cl = utf8_clean(l);
-    add_history(cl);
-    logj(json_pack("{s:s,s:I,s:s}", "t", "user", "ts", now(), "text", cl));
-    user_turns++;
-    note("steered: %s", cl);
-    steered = 1;
-    turn_posted = 0;
-    if (turn_ev == EV_NEED_HUMAN || turn_ev == EV_DONE) turn_ev = EV_NONE;
-    if (!mid_ho) drv->steer(cl);
-    free(cl);
+    do_steer(l);
 }
 
 static void poll_steer(void) {
+    if (rpc_mode) {
+        char *l;
+        if (!rd_has_line(&steer_rd)) {
+            int f = rd_feed(&steer_rd);
+            if (f == 0) { steer_eof = 1; if (rd_tail(&steer_rd, &l)) rpc_handle(l); }
+            if (f <= 0) return;
+        }
+        while (rd_pop(&steer_rd, &l)) rpc_handle(l);
+        return;
+    }
     int f = rd_feed(&steer_rd);
     if (f <= 0) { if (f == 0) steer_eof = 1; return; }
     Buf joined = {0};
@@ -670,37 +753,43 @@ static int apply_title(const char *raw, int manual, const char **err) {
     return 1;
 }
 
+static int do_title(const char *raw, int manual, const char **err) {
+    int rc = apply_title(raw, manual, err);
+    if (rc > 0) {
+        logj(json_pack("{s:s,s:I,s:s,s:b}", "t", "title", "ts", now(), "title", sess_title, "manual", manual));
+        emit_title(sess_title, manual);
+    }
+    return rc;
+}
+
+static json_t *status_json(void) {
+    return json_pack("{s:s,s:s,s:s?,s:s,s:s,s:s,s:s?,s:I,s:I,s:I,s:{s:I,s:I,s:I},s:b}",
+                     "version", MINAR_VERSION, "session", sess_id, "title", sess_title,
+                     "cwd", ccwd, "transcript", sess_path, "driver", drv->name, "model", model,
+                     "ctx", (json_int_t)ctx, "window", (json_int_t)win, "handoff_at", (json_int_t)limit(),
+                     "tokens", "input", (json_int_t)(base_in + win_in),
+                     "cached", (json_int_t)(base_cached + win_cached),
+                     "output", (json_int_t)(base_out + win_out), "in_turn", turn_busy);
+}
+
 static json_t *host_dispatch(json_t *req) {
     const char *tool = jps(req, "tool"), *tx = jps(req, "arg");
     if (!tool || !*tool) return json_pack("{s:b,s:s}", "ok", 0, "error", "missing tool");
-    if (eq(tool, "status"))
-        return json_pack("{s:b,s:s,s:s,s:s?,s:s,s:s,s:s,s:s?,s:I,s:I,s:I,s:{s:I,s:I,s:I}}",
-                         "ok", 1, "tool", "status", "session", sess_id, "title", sess_title,
-                         "cwd", ccwd, "transcript", sess_path, "driver", drv->name, "model", model,
-                         "ctx", (json_int_t)ctx, "window", (json_int_t)win,
-                         "handoff_at", (json_int_t)limit(),
-                         "tokens", "input", (json_int_t)(base_in + win_in),
-                         "cached", (json_int_t)(base_cached + win_cached),
-                         "output", (json_int_t)(base_out + win_out));
+    if (eq(tool, "status")) {
+        json_t *st = status_json();
+        json_object_set_new(st, "ok", json_true());
+        json_object_set_new(st, "tool", json_string("status"));
+        return st;
+    }
     if (eq(tool, "title")) {
         const char *err = NULL;
-        int rc = apply_title(tx ? tx : "", 0, &err);
-        if (rc < 0) return json_pack("{s:b,s:s}", "ok", 0, "error", err);
-        if (rc > 0) {
-            logj(json_pack("{s:s,s:I,s:s,s:b}", "t", "title", "ts", now(), "title", sess_title, "manual", 0));
-            note("title: %s", sess_title);
-        }
+        if (do_title(tx ? tx : "", 0, &err) < 0) return json_pack("{s:b,s:s}", "ok", 0, "error", err);
         return json_pack("{s:b,s:s,s:s}", "ok", 1, "tool", "title", "title", sess_title);
     }
     if (eq(tool, "post")) {
         if (!tx || !*tx) return json_pack("{s:b,s:s}", "ok", 0, "error", "post requires a message");
         char *msg = utf8_clean(tx);
-        ui_mode(UI_IDLE);
-        if (ansi) { fputc('\n', stderr); fflush(stderr); }
-        fputs(msg, stdout);
-        if (msg[strlen(msg) - 1] != '\n') putchar('\n');
-        fflush(stdout);
-        if (ansi) { fputc('\n', stderr); fflush(stderr); }
+        emit_post(msg);
         logj(json_pack("{s:s,s:I,s:s,s:s}", "t", "host", "ts", now(), "tool", "post", "arg", msg));
         free(msg);
         turn_posted = 1;
@@ -721,10 +810,12 @@ static json_t *host_dispatch(json_t *req) {
     json_t *resp;
     if (eq(tool, "done")) {
         turn_ev = EV_DONE;
+        free(turn_detail), turn_detail = ctx_s ? strdup(ctx_s) : NULL;
         note("done%s%s", ctx_s ? ": " : "", ctx_s ? ctx_s : "");
         resp = json_pack("{s:b,s:s}", "ok", 1, "tool", "done");
     } else if (eq(tool, "need_human")) {
         turn_ev = EV_NEED_HUMAN;
+        free(turn_detail), turn_detail = ctx_s ? strdup(ctx_s) : NULL;
         note("need_human: %s (type anytime to reply)", ctx_s);
         resp = json_pack("{s:b,s:s,s:s}", "ok", 1, "tool", "need_human", "note",
                          "shown to user; continue unblocked work now, or end turn when fully blocked");
@@ -865,7 +956,7 @@ static json_t *read_msg(void) {
     for (;;) {
         handle_intr();
         if (rd_pop(&ch.rd, &l)) { if ((j = parse_line(l))) return j; continue; }
-        int m = pselect_intr(1, in_turn && can_steer && !steer_eof && !intr_seen, NULL);
+        int m = pselect_intr(1, in_turn && want_stdin(), NULL);
         if (m < 0) return NULL;
         if (m & 1) {
             int f = rd_feed(&ch.rd);
@@ -1256,7 +1347,7 @@ static char *oa_exec_bash(const char *cmd) {
     int bg = 0;
     char tmp[4096];
     for (;;) {
-        int m = pselect_intr(1, can_steer && !steer_eof, &dl);
+        int m = pselect_intr(1, want_stdin(), &dl);
         if (m < 0) break;
         if (m == 0) { bg = 2; break; }
         if (m & 1) {
@@ -1414,7 +1505,7 @@ static int oa_turn(const char *full) {
                     buf_add(&errb, l, strlen(l));
                 }
             }
-            int m = pselect_intr(1, can_steer && !steer_eof, NULL);
+            int m = pselect_intr(1, want_stdin(), NULL);
             if (m < 0) break;
             if ((m & 1) && rd_feed(&ch.rd) <= 0) break;
             if (m & 4) host_accept();
@@ -1521,12 +1612,15 @@ static int turn(const char *msg) {
     char *cmsg = utf8_clean(msg), *next = NULL;
     int rc = 1, r = 2, logged = 0, backoff = 0, nudges = 0, total_nudges = 0, resend = 0;
     steered = turn_posted = 0;
+    turn_busy = 1;
+    free(turn_detail), turn_detail = NULL;
     for (int attempt = 0;; attempt++) {
         json_t *j;
         r = 0;
         if (attempt == 0) intr = 0;
-        if (!(mid_ho && turn_ev == EV_NEED_HUMAN)) turn_ev = EV_NONE;
-        intr_seen = mid_ho = last_exit = steer_eof = turn_tools = 0;
+        if (!(mid_ho && turn_ev == EV_NEED_HUMAN)) { turn_ev = EV_NONE; free(turn_detail); turn_detail = NULL; }
+        intr_seen = mid_ho = last_exit = turn_tools = 0;
+        if (!rpc_mode) steer_eof = 0;
         want_handoff = 0;
         int fresh = 0;
         if (drv == OPENAI) {
@@ -1560,7 +1654,7 @@ static int turn(const char *msg) {
         }
         text.n = 0;
         if (!resend) ch.steer_q.n = 0;
-        if (can_steer) steer_rd.len = steer_rd.off = steer_rd.scan = 0;
+        if (can_steer && !rpc_mode) steer_rd.len = steer_rd.off = steer_rd.scan = 0;
         need_opening = 0;
         host_drain();
         in_turn = 1;
@@ -1608,7 +1702,7 @@ static int turn(const char *msg) {
             if (intr_seen || intr) { rc = 130; break; }
             if (turn_ev == EV_DONE) { rc = 0; break; }
             if (turn_ev == EV_NEED_HUMAN) {
-                if (!one_shot) { rc = 0; break; }    /* REPL prompt itself waits for the human */
+                if (!one_shot) { rc = 0; break; }    /* REPL / RPC returns control to caller */
                 note("blocked on need_human; waiting for reply (Ctrl-D/Ctrl-C to stop)");
                 char *reply = read_line(1);
                 if (!reply) { rc = intr ? 130 : 3; note("stopped waiting for human input"); break; }
@@ -1646,8 +1740,16 @@ retry_check:
         backoff++;
         note("retrying in %ds (attempt %d, %s; Ctrl-C to stop)", delay, backoff, resend ? "same window" : "handoff");
         struct timespec dl = mono_after(delay);
-        if (pselect_intr(0, 0, &dl) < 0) { note("retry cancelled"); rc = 130; break; }
+        int cancelled = 0;
+        for (;;) {
+            int m = pselect_intr(0, rpc_mode && !steer_eof, &dl);
+            if (m < 0) { cancelled = 1; break; }
+            if (m == 0) break;
+            if (m & 2) { poll_steer(); if (intr_seen || intr) { cancelled = 1; break; } }
+        }
+        if (cancelled) { note("retry cancelled"); rc = 130; break; }
     }
+    turn_busy = 0;
     free(next), free(cmsg);
     return rc;
 }
@@ -1668,7 +1770,7 @@ static void status(void) {
 }
 
 static void usage(void) {
-    fputs("usage: minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT]\n"
+    fputs("usage: minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT | --rpc]\n"
           "       minar call <tool> (body on stdin)\n"
           "       minar --source | --version\n"
           "REPL: /handoff [prompt]  /switch <driver> [model]  /title [text]  /status  /quit\n", stderr);
@@ -1883,6 +1985,116 @@ static int list_sessions(const char *sdir) {
     return 0;
 }
 
+static int do_switch(const char *d, const char *m) {
+    const Driver *nd = find_driver(d);
+    if (!nd) return -1;
+    close_child();
+    win = 0;
+    free(model);
+    drv = nd, model = m && *m ? utf8_clean(m) : NULL;
+    note("switched to %s%s%s", drv->name, model ? " " : "", model ? model : "");
+    return 0;
+}
+
+static void do_cancel(void) {
+    if (in_turn) { intr++; handle_intr(); }
+    else intr_seen = 1;
+}
+
+/* ---------- 6. JSON-RPC 2.0 over stdio (--rpc) ---------- */
+
+static void rpc_emit(json_t *j) {
+    size_t n;
+    char *s = json_line(j, &n);
+    if (!s) return;
+    sock_write(1, s, n);
+    free(s);
+}
+static void rpc_ev(json_t *p) {
+    rpc_emit(json_pack("{s:s,s:s,s:o}", "jsonrpc", "2.0", "method", "event", "params", p));
+}
+static void rpc_res(json_t *id, json_t *res) {
+    if (!id) { json_decref(res); return; }
+    rpc_emit(json_pack("{s:s,s:O,s:o}", "jsonrpc", "2.0", "id", id, "result", res));
+}
+static void rpc_err(json_t *id, int code, const char *msg) {
+    if (!id) return;
+    rpc_emit(json_pack("{s:s,s:O,s:{s:i,s:s}}", "jsonrpc", "2.0", "id", id, "error", "code", code, "message", msg));
+}
+
+static void rpc_handle(char *l) {
+    l = trim(l);
+    if (!*l) return;
+    json_t *req = parse_line(l);
+    if (!req || !json_is_object(req)) {
+        json_decref(req);
+        json_t *nul = json_null();
+        rpc_err(nul, -32700, "parse error");
+        json_decref(nul);
+        return;
+    }
+    json_t *id = json_object_get(req, "id"), *params = json_object_get(req, "params");
+    const char *m = jps(req, "method");
+    int bad_id = id && !json_is_string(id) && !json_is_number(id) && !json_is_null(id);
+    if (bad_id || !m || !*m) {
+        json_t *eid = (!bad_id && id) ? json_incref(id) : json_null();
+        rpc_err(eid, -32600, "invalid request");
+        json_decref(eid), json_decref(req);
+        return;
+    }
+    if (params && !json_is_null(params) && !json_is_object(params)) {
+        rpc_err(id, -32602, "params must be an object");
+        json_decref(req);
+        return;
+    }
+    if (!json_is_object(params)) params = NULL;
+    if (eq(m, "status")) {
+        rpc_res(id, status_json());
+    } else if (eq(m, "turn")) {
+        const char *tx = params ? jps(params, "text") : NULL;
+        if (turn_busy) rpc_err(id, -32001, "turn already in progress");
+        else if (!tx || !*tx) rpc_err(id, -32602, "turn requires params.text");
+        else {
+            int rc = turn(tx);
+            const char *st = rc == 130 ? "cancelled"
+                           : rc == 0 && turn_ev == EV_DONE ? "done"
+                           : rc == 0 && turn_ev == EV_NEED_HUMAN ? "need_human"
+                           : rc == 3 ? "incomplete" : "error";
+            rpc_res(id, json_pack("{s:s,s:i,s:s?,s:I,s:{s:I,s:I,s:I}}",
+                                  "status", st, "exit_code", rc, "detail", turn_detail,
+                                  "ctx", (json_int_t)ctx,
+                                  "tokens", "input", (json_int_t)(base_in + win_in),
+                                  "cached", (json_int_t)(base_cached + win_cached),
+                                  "output", (json_int_t)(base_out + win_out)));
+        }
+    } else if (eq(m, "steer")) {
+        const char *tx = params ? jps(params, "text") : NULL;
+        if (!in_turn) rpc_err(id, -32002, "no active turn");
+        else if (intr_seen) rpc_err(id, -32002, "turn is cancelling");
+        else if (!tx || !*tx) rpc_err(id, -32602, "steer requires params.text");
+        else { do_steer(tx); rpc_res(id, json_pack("{s:b}", "ok", 1)); }
+    } else if (eq(m, "cancel")) {
+        if (!turn_busy) rpc_err(id, -32002, "no active turn");
+        else { do_cancel(); rpc_res(id, json_pack("{s:b}", "ok", 1)); }
+    } else if (eq(m, "handoff")) {
+        if (turn_busy) rpc_err(id, -32001, "turn already in progress");
+        else { close_child(); rpc_res(id, json_pack("{s:b}", "ok", 1)); }
+    } else if (eq(m, "switch")) {
+        if (turn_busy) rpc_err(id, -32001, "turn already in progress");
+        else if (do_switch(params ? jps(params, "driver") : NULL, params ? jps(params, "model") : NULL))
+            rpc_err(id, -32602, "unknown driver (use claude|codex|agy|openai)");
+        else rpc_res(id, json_pack("{s:b,s:s,s:s?}", "ok", 1, "driver", drv->name, "model", model));
+    } else if (eq(m, "title")) {
+        const char *tx = params ? jps(params, "text") : NULL, *err = NULL;
+        if (!tx) rpc_res(id, json_pack("{s:b,s:s?}", "ok", 1, "title", sess_title));
+        else if (do_title(tx, 1, &err) < 0) rpc_err(id, -32602, err);
+        else rpc_res(id, json_pack("{s:b,s:s}", "ok", 1, "title", sess_title));
+    } else {
+        rpc_err(id, -32601, "method not found");
+    }
+    json_decref(req);
+}
+
 static int dispatch(char *l) {
     if (eq(l, "/quit")) return 1;
     if (!strncmp(l, "/handoff", 8) && (!l[8] || l[8] == ' ')) {
@@ -1892,23 +2104,13 @@ static int dispatch(char *l) {
         else note("next message opens a new window");
     } else if (!strncmp(l, "/switch", 7) && (!l[7] || l[7] == ' ')) {
         char *d = strtok(l + 7, " \t"), *m = strtok(NULL, " \t");
-        const Driver *nd = find_driver(d);
-        if (!nd) { fputs("usage: /switch claude|codex|agy|openai [model]\n", stderr); return 0; }
-        close_child();
-        win = 0;
-        free(model);
-        drv = nd, model = m ? utf8_clean(m) : NULL;
-        note("switched to %s%s%s", drv->name, model ? " " : "", model ? model : "");
+        if (do_switch(d, m)) fputs("usage: /switch claude|codex|agy|openai [model]\n", stderr);
     } else if (!strncmp(l, "/title", 6) && (!l[6] || l[6] == ' ')) {
         char *rest = l + 6 + strspn(l + 6, " \t");
         if (!*rest) note("title: %s", sess_title ? sess_title : "(untitled)");
         else {
             const char *err = NULL;
-            if (apply_title(rest, 1, &err) < 0) note("%s", err);
-            else {
-                logj(json_pack("{s:s,s:I,s:s,s:b}", "t", "title", "ts", now(), "title", sess_title, "manual", 1));
-                note("title: %s", sess_title);
-            }
+            if (do_title(rest, 1, &err) < 0) note("%s", err);
         }
     } else if (eq(l, "/status")) status();
     else if (l[0] == '/')
@@ -1939,6 +2141,7 @@ int main(int argc, char **argv) {
     drv = &drivers[0];
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (eq(a, "--rpc")) { rpc_mode = 1; continue; }
         if (eq(a, "--resume") && (i + 1 >= argc || argv[i + 1][0] == '-')) { list_sess = 1; continue; }
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!v) usage();
@@ -1950,6 +2153,8 @@ int main(int argc, char **argv) {
         else if (eq(a, "-p")) prompt = v;
         else usage();
     }
+    if (rpc_mode && (prompt || list_sess)) usage();
+    if (rpc_mode) ansi = 0;
     if (!home) { fputs("minar: HOME is not set\n", stderr); return 2; }
     if (list_sess) {
         char *sdir = cat(home, "/.minar/sessions/");
@@ -1985,7 +2190,7 @@ int main(int argc, char **argv) {
             if (!fseek(f, -1, SEEK_END) && fgetc(f) != '\n') { fseek(f, 0, SEEK_END); fputc('\n', f); }
             fclose(f);
         }
-        scan_transcript(sess_path, !prompt, NULL, NULL);
+        scan_transcript(sess_path, !prompt && !rpc_mode, NULL, NULL);
     }
 
     struct sigaction sa = {0};
@@ -1996,36 +2201,45 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     host_init();
-    note("session %s%s%s (%s)", sess_id, sess_title ? " — " : "", sess_title ? sess_title : "", drv->name);
-
-    if (isatty(0)) {
+    int rc = 0;
+    if (rpc_mode) {
         can_steer = 1;
-        rl_readline_name = "minar";
-        rl_outstream = stderr;
-        rl_attempted_completion_function = complete;
-        using_history();
-        stifle_history(2000);
-        read_history(hist_path);
-    }
-    if (prompt) {
-        one_shot = 1;
-        int r = turn(prompt);
+        json_t *rdy = status_json();
+        json_object_set_new(rdy, "type", json_string("ready"));
+        rpc_ev(rdy);
+        char *l;
+        for (;;) {
+            int rr = rd_pop(&steer_rd, &l) ? 1 : (steer_eof ? rd_tail(&steer_rd, &l) : rd_line(&steer_rd, &l));
+            if (rr < 0) { intr = 0; continue; }
+            if (rr == 0) break;
+            rpc_handle(l);
+        }
+    } else {
+        note("session %s%s%s (%s)", sess_id, sess_title ? " — " : "", sess_title ? sess_title : "", drv->name);
+        if (isatty(0)) {
+            can_steer = 1;
+            rl_readline_name = "minar";
+            rl_outstream = stderr;
+            rl_attempted_completion_function = complete;
+            using_history();
+            stifle_history(2000);
+            read_history(hist_path);
+        }
+        if (prompt) {
+            one_shot = 1;
+            rc = turn(prompt);
+        } else {
+            for (char *l; (l = read_line(0)); ) {
+                int quit = dispatch(l);
+                free(l);
+                if (quit) break;
+            }
+        }
         if (isatty(0)) write_history(hist_path);
-        close_child();
-        host_close();
-        sess_unlock();
-        free(steer_rd.b);
-        return r;
     }
-    for (char *l; (l = read_line(0)); ) {
-        int quit = dispatch(l);
-        free(l);
-        if (quit) break;
-    }
-    if (isatty(0)) write_history(hist_path);
     close_child();
     host_close();
     sess_unlock();
-    free(steer_rd.b);
-    return 0;
+    free(steer_rd.b), free(turn_detail);
+    return rc;
 }

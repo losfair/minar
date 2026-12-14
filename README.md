@@ -32,9 +32,11 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 
 ## Use
 
-    minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT]
+    minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT | --rpc]
     minar call <tool>                  # payload on stdin (e.g. heredoc <<'EOF')
     minar --source | --version
+
+- `--rpc`: NDJSON JSON-RPC 2.0 over `stdin`/`stdout` (designed for programmatic remote control such as `ssh -T host "cd /proj && minar --rpc"`). Emits a `ready` notification on startup, streams `event` notifications (`post`, `think`, `tool_start`, `tool_end`, `title`, `note`), and accepts methods `turn`, `steer`, `cancel`, `status`, `handoff`, `switch`, and `title` (`steer`/`cancel`/`status` work mid-turn and `cancel`/`status` also work during retry backoff).
 
 - `--driver openai`: native OpenAI-compatible Chat Completions with reasoning (`reasoning_content` / `reasoning` / `reasoning_details`) + `Bash` tool via `curl` SSE (no extra link deps). Uses `--model`, `OPENAI_BASE_URL` (default `https://api.openai.com/v1`), optional `OPENAI_API_KEY`, and optional `OPENAI_REASONING_EFFORT`. A Bash command still running after `MINAR_BASH_TIMEOUT` seconds (default 120, range 1–86400) is moved to the background (not killed) and its pid and log path are returned to the model.
 - `--resume [ID]`: with `ID`, resume that session in a fresh context window; without `ID`, list saved sessions (`id<TAB>title<TAB>cwd`, newest first).

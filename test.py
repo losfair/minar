@@ -2455,6 +2455,283 @@ class T(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close()
 
+    def test_rpc_stdio_protocol(self):
+        # End-to-end JSON-RPC 2.0 over stdio (--rpc): ready/events, error codes, turn/status/title/handoff/switch,
+        # mid-turn status/steer/re-entrancy/cancel escalation, backoff cancel, need_human, pipelined+EOF,
+        # --resume without replay, and openai steer-to-background.
+        import http.server, re, select, threading
+
+        def start_rpc(box, *args):
+            p = subprocess.Popen(
+                [MINAR, '--rpc', *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, bufsize=0, env=box.env, cwd=box.cwd
+            )
+            p._rbuf = bytearray()
+            return p
+
+        def send(proc, obj):
+            data = ((obj if isinstance(obj, str) else json.dumps(obj)) + '\n').encode('utf-8')
+            proc.stdin.write(data)
+            proc.stdin.flush()
+
+        def recv_until(proc, pred, timeout=10.0):
+            msgs = []
+            end = time.time() + timeout
+            fd = proc.stdout.fileno()
+            while time.time() < end:
+                while b'\n' in proc._rbuf:
+                    nl = proc._rbuf.index(b'\n')
+                    line = bytes(proc._rbuf[:nl]).decode('utf-8')
+                    del proc._rbuf[:nl + 1]
+                    m = json.loads(line)
+                    msgs.append(m)
+                    if pred(m): return msgs
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if r:
+                    chunk = os.read(fd, 4096)
+                    if not chunk: break
+                    proc._rbuf.extend(chunk)
+            raise AssertionError(f'timeout waiting for RPC frame; got {msgs!r}')
+
+        # 0. Conflicting CLI flags rejected with exit 2
+        b0 = Box()
+        try:
+            for bad in (('--rpc', '-p', 'hi'), ('--rpc', '--resume')):
+                r = subprocess.run([MINAR, *bad], capture_output=True, text=True, env=b0.env, cwd=b0.cwd, timeout=5)
+                self.assertEqual(r.returncode, 2, (bad, r.stderr))
+        finally: b0.close()
+
+        # 1. Persistent session: ready, error codes, turn+events, title, handoff, switch, mid-turn steer/status/cancel, need_human
+        b = Box()
+        try:
+            p = start_rpc(b)
+            try:
+                # ready notification on startup
+                init = recv_until(p, lambda m: m.get('method') == 'event' and m['params'].get('type') == 'ready')
+                rdy = init[-1]['params']
+                sid = rdy['session']
+                self.assertEqual(rdy['driver'], 'claude')
+                self.assertEqual(rdy['cwd'], b.cwd)
+                self.assertFalse(rdy['in_turn'])
+
+                # JSON-RPC 2.0 error handling + silent notification
+                send(p, '{bad json')
+                m = recv_until(p, lambda x: 'error' in x)[-1]
+                self.assertEqual((m['id'], m['error']['code']), (None, -32700))
+
+                send(p, {'jsonrpc': '2.0', 'id': True, 'method': 'status'})
+                m = recv_until(p, lambda x: 'error' in x)[-1]
+                self.assertEqual((m['id'], m['error']['code']), (None, -32600))
+
+                send(p, {'jsonrpc': '2.0', 'method': 'unknown_notif'})  # no id -> no reply
+                send(p, {'jsonrpc': '2.0', 'id': 'e1', 'method': 'nope'})
+                m = recv_until(p, lambda x: x.get('id') == 'e1')[-1]
+                self.assertEqual(m['error']['code'], -32601)
+
+                send(p, {'jsonrpc': '2.0', 'id': 'e2', 'method': 'turn', 'params': []})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 'e2')[-1]['error']['code'], -32602)
+
+                send(p, {'jsonrpc': '2.0', 'id': 'e3', 'method': 'steer', 'params': {'text': 'x'}})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 'e3')[-1]['error']['code'], -32002)
+
+                send(p, {'jsonrpc': '2.0', 'id': 'e4', 'method': 'cancel'})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 'e4')[-1]['error']['code'], -32002)
+
+                # Full turn with thinking + tool + post + done
+                send(p, {'jsonrpc': '2.0', 'id': 1, 'method': 'turn', 'params': {'text': 'THINK PAR'}})
+                frames = recv_until(p, lambda x: x.get('id') == 1)
+                ev_types = [x['params']['type'] for x in frames if x.get('method') == 'event']
+                for et in ('think', 'tool_start', 'tool_end', 'post', 'note'):
+                    self.assertIn(et, ev_types, ev_types)
+                res1 = frames[-1]['result']
+                self.assertEqual((res1['status'], res1['exit_code'], res1['detail']), ('done', 0, 'ok'))
+                posts = [x['params']['text'] for x in frames if x.get('method') == 'event' and x['params']['type'] == 'post']
+                self.assertIn('Hello from claude', posts)
+
+                # Manual title + handoff + switch
+                send(p, {'jsonrpc': '2.0', 'id': 2, 'method': 'title', 'params': {'text': '远程任务。'}})
+                tf = recv_until(p, lambda x: x.get('id') == 2)
+                self.assertEqual(tf[-1]['result'], {'ok': True, 'title': '远程任务'})
+                self.assertTrue(any(x.get('method') == 'event' and x['params'].get('type') == 'title'
+                                    and x['params']['manual'] for x in tf))
+
+                send(p, {'jsonrpc': '2.0', 'id': 3, 'method': 'handoff'})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 3)[-1]['result'], {'ok': True})
+
+                send(p, {'jsonrpc': '2.0', 'id': 4, 'method': 'switch', 'params': {'driver': 'codex', 'model': 'm-rpc'}})
+                sw = recv_until(p, lambda x: x.get('id') == 4)[-1]['result']
+                self.assertEqual(sw, {'ok': True, 'driver': 'codex', 'model': 'm-rpc'})
+
+                # Mid-turn status, re-entrant turn rejection (-32001), and steer with leading '/'
+                send(p, {'jsonrpc': '2.0', 'id': 5, 'method': 'turn', 'params': {'text': 'SLOW'}})
+                b.wait_ev(ev='waiting')
+                send(p, {'jsonrpc': '2.0', 'id': 6, 'method': 'status'})
+                st6 = recv_until(p, lambda x: x.get('id') == 6)[-1]['result']
+                self.assertTrue(st6['in_turn'])
+                self.assertEqual((st6['driver'], st6['model'], st6['title']), ('codex', 'm-rpc', '远程任务'))
+
+                send(p, {'jsonrpc': '2.0', 'id': 7, 'method': 'turn', 'params': {'text': 'nested'}})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 7)[-1]['error']['code'], -32001)
+
+                send(p, {'jsonrpc': '2.0', 'id': 8, 'method': 'steer', 'params': {'text': '/tmp/check-this'}})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 8)[-1]['result'], {'ok': True})
+                t5 = recv_until(p, lambda x: x.get('id') == 5)[-1]['result']
+                self.assertEqual(t5['status'], 'done')
+                steers = [e['msg']['params']['input'][0]['text'] for e in b.events(ev='recv') if e['msg'].get('method') == 'turn/steer']
+                self.assertIn('/tmp/check-this', steers, steers)
+
+                # Mid-turn cancel escalation (1st protocol cancel ignored -> 2nd SIGTERM kills)
+                send(p, {'jsonrpc': '2.0', 'id': 9, 'method': 'turn', 'params': {'text': 'HANG'}})
+                b.wait_ev(2, ev='waiting')
+                send(p, {'jsonrpc': '2.0', 'id': 10, 'method': 'cancel'})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 10)[-1]['result'], {'ok': True})
+                time.sleep(0.2)
+                send(p, {'jsonrpc': '2.0', 'id': 11, 'method': 'cancel'})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 11)[-1]['result'], {'ok': True})
+                t9 = recv_until(p, lambda x: x.get('id') == 9)[-1]['result']
+                self.assertEqual((t9['status'], t9['exit_code']), ('cancelled', 130))
+
+                # need_human returns immediately to RPC caller; next turn answers it
+                send(p, {'jsonrpc': '2.0', 'id': 12, 'method': 'switch', 'params': {'driver': 'claude'}})
+                recv_until(p, lambda x: x.get('id') == 12)
+                send(p, {'jsonrpc': '2.0', 'id': 13, 'method': 'turn', 'params': {'text': 'NEED_HUMAN'}})
+                t13 = recv_until(p, lambda x: x.get('id') == 13)[-1]['result']
+                self.assertEqual((t13['status'], t13['exit_code']), ('need_human', 0))
+                self.assertTrue(t13['detail'])
+
+                # Retry backoff: status + cancel mid-backoff
+                send(p, {'jsonrpc': '2.0', 'id': 14, 'method': 'turn', 'params': {'text': 'CRASH'}})
+                recv_until(p, lambda x: x.get('method') == 'event' and x['params'].get('type') == 'note'
+                                        and 'retrying in' in x['params']['text'])
+                send(p, {'jsonrpc': '2.0', 'id': 15, 'method': 'status'})
+                self.assertTrue(recv_until(p, lambda x: x.get('id') == 15)[-1]['result']['in_turn'])
+                send(p, {'jsonrpc': '2.0', 'id': 16, 'method': 'cancel'})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 16)[-1]['result'], {'ok': True})
+                t14 = recv_until(p, lambda x: x.get('id') == 14)[-1]['result']
+                self.assertEqual((t14['status'], t14['exit_code']), ('cancelled', 130))
+
+                p.stdin.close()
+                p.wait(timeout=10)
+                err = p.stderr.read().decode('utf-8', 'replace')
+                assert_clean(err)
+                self.assertEqual(err, '', f'unexpected stderr in --rpc mode: {err!r}')
+                self.assertEqual(p.returncode, 0)
+            finally:
+                if p.poll() is None: p.kill(); p.wait()
+                for s in (p.stdin, p.stdout, p.stderr):
+                    try: s.close()
+                    except OSError: pass
+
+            # 2. One-shot pipelined stdin + immediate EOF on --resume <sid> --rpc
+            piped = (
+                json.dumps({'jsonrpc': '2.0', 'id': 'p1', 'method': 'turn', 'params': {'text': 'hi'}}) + '\n' +
+                json.dumps({'jsonrpc': '2.0', 'id': 'p2', 'method': 'status'}) + '\n'
+            )
+            r = subprocess.run([MINAR, '--rpc', '--resume', sid], input=piped,
+                               capture_output=True, text=True, env=b.env, cwd=b.cwd, timeout=15)
+            assert_clean(r.stderr)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stderr, '')
+            lines = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
+            self.assertEqual(lines[0]['params']['type'], 'ready')
+            self.assertEqual(lines[0]['params']['title'], '远程任务')
+            by_id = {x['id']: x for x in lines if 'id' in x}
+            self.assertEqual(by_id['p1']['result']['status'], 'done')
+            self.assertEqual(by_id['p2']['result']['session'], sid)
+        finally: b.close()
+
+        # 3. OpenAI --rpc mid-turn steer immediately backgrounds slow Bash command
+        reqs = []
+        state = {'n': 0}
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                ln = int(self.headers.get('Content-Length', '0'))
+                reqs.append(json.loads(self.rfile.read(ln).decode('utf-8')))
+                state['n'] += 1
+                n = state['n']
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                def ev(o): self.wfile.write(('data: ' + json.dumps(o) + '\n\n').encode()); self.wfile.flush()
+                if n == 1:
+                    ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'rb1', 'type': 'function',
+                        'function': {'name': 'Bash', 'arguments': json.dumps({'command': 'echo rpc-started && sleep 30'})}}]}}]})
+                elif n == 2:
+                    cmd = f'printf "%s" "rpc-pivoted" | "{MINAR}" call post && printf "%s" "ok" | "{MINAR}" call done'
+                    ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'rb2', 'type': 'function',
+                        'function': {'name': 'Bash', 'arguments': json.dumps({'command': cmd})}}]}}]})
+                else:
+                    ev({'choices': [{'delta': {'content': 'end'}}]})
+                ev({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+                self.wfile.write(b'data: [DONE]\n\n')
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        b3 = Box(OPENAI_BASE_URL=f'http://127.0.0.1:{srv.server_address[1]}/v1')
+        bg_pid, bg_log = None, None
+        try:
+            p = start_rpc(b3, '--driver', 'openai', '--model', 'm')
+            try:
+                recv_until(p, lambda m: m.get('method') == 'event' and m['params'].get('type') == 'ready')
+                t0 = time.time()
+                send(p, {'jsonrpc': '2.0', 'id': 'oa1', 'method': 'turn', 'params': {'text': 'go'}})
+                recv_until(p, lambda m: m.get('method') == 'event' and m['params'].get('type') == 'tool_start')
+                time.sleep(0.2)
+                send(p, {'jsonrpc': '2.0', 'id': 'oa2', 'method': 'steer', 'params': {'text': 'pivot rpc'}})
+                frames = recv_until(p, lambda m: m.get('id') == 'oa1')
+                dt = time.time() - t0
+                self.assertLess(dt, 5.0, f'openai --rpc steer did not background ({dt:.2f}s)')
+                self.assertEqual(frames[-1]['result']['status'], 'done')
+                tends = [x['params']['output'] for x in frames if x.get('method') == 'event' and x['params']['type'] == 'tool_end']
+                self.assertTrue(tends and '[moved to background on user steer;' in tends[0], tends)
+                m_bg = re.search(r'pid (\d+), log: ([^ \]]+)', tends[0])
+                bg_pid, bg_log = int(m_bg.group(1)), m_bg.group(2)
+                p.stdin.close(); p.wait(timeout=10)
+                err = p.stderr.read().decode('utf-8', 'replace')
+                assert_clean(err)
+                self.assertEqual(err, '')
+            finally:
+                if p.poll() is None: p.kill(); p.wait()
+                for s in (p.stdin, p.stdout, p.stderr):
+                    try: s.close()
+                    except OSError: pass
+        finally:
+            if bg_pid:
+                try: os.killpg(bg_pid, signal.SIGKILL)
+                except OSError: pass
+            if bg_log and os.path.exists(bg_log):
+                try: os.unlink(bg_log)
+                except OSError: pass
+            b3.close(); srv.shutdown(); srv.server_close()
+
+        # 4. Abrupt remote peer drop (both stdin & stdout closed mid-turn, e.g. ssh -T disconnect):
+        # minar must detect broken stdout, terminate the child, exit cleanly, and release session flock.
+        b4 = Box()
+        try:
+            p4 = start_rpc(b4)
+            try:
+                sid4 = recv_until(p4, lambda m: m.get('method') == 'event' and m['params'].get('type') == 'ready')[-1]['params']['session']
+                send(p4, {'jsonrpc': '2.0', 'id': 1, 'method': 'turn', 'params': {'text': 'HANG'}})
+                b4.wait_ev(ev='waiting')
+                t0 = time.time()
+                p4.stdin.close(); p4.stdout.close()
+                p4.wait(timeout=6)
+                dt = time.time() - t0
+                self.assertLess(dt, 5.0, f'abrupt peer drop did not exit promptly ({dt:.2f}s)')
+                err4 = p4.stderr.read().decode('utf-8', 'replace')
+                assert_clean(err4)
+                # Session flock is immediately available for --resume
+                r4 = subprocess.run([MINAR, '--rpc', '--resume', sid4], input='',
+                                    capture_output=True, text=True, env=b4.env, cwd=b4.cwd, timeout=5)
+                self.assertEqual(r4.returncode, 0, r4.stderr)
+                self.assertEqual(json.loads(r4.stdout.splitlines()[0])['params']['session'], sid4)
+            finally:
+                if p4.poll() is None: p4.kill(); p4.wait()
+                for s in (p4.stdin, p4.stdout, p4.stderr):
+                    try: s.close()
+                    except OSError: pass
+        finally: b4.close()
+
 
 if __name__ == '__main__':
     print('minar binary:', MINAR)
