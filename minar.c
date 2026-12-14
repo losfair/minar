@@ -1974,9 +1974,13 @@ static int list_sessions(const char *sdir) {
         buf_fmt(&p, "%s%s.jsonl", sdir, es[i].id);
         scan_transcript(p.p, 0, &es[i].label, &es[i].scwd);
         free(p.p);
-        printf("%s\t%s\t%s\n", es[i].id,
-               (es[i].label && *es[i].label) ? es[i].label : "(untitled)",
-               es[i].scwd ? es[i].scwd : "");
+        char *cid = utf8_clean(es[i].id);
+        char *cl = es[i].label && *es[i].label ? utf8_clean(es[i].label) : NULL;
+        char *cc = es[i].scwd && *es[i].scwd ? utf8_clean(es[i].scwd) : NULL;
+        json_t *row = json_pack("{s:s,s:s?,s:s?,s:I}", "session", cid, "title", cl, "cwd", cc,
+                                "updated_at", (json_int_t)es[i].mt);
+        if (row) { json_dumpf(row, stdout, JSON_COMPACT); putchar('\n'); json_decref(row); }
+        free(cid), free(cl), free(cc);
         free(es[i].id), free(es[i].label), free(es[i].scwd);
     }
     free(es);

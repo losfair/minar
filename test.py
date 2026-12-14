@@ -1720,7 +1720,7 @@ class T(unittest.TestCase):
             b.close()
 
     def test_resume_list(self):
-        # `minar --resume` with no ID lists saved sessions newest-first as `id\ttitle\tcwd`
+        # `minar --resume` with no ID lists saved sessions newest-first as JSONL
         b = Box()
         try:
             r0 = b.run('--resume')
@@ -1745,11 +1745,13 @@ class T(unittest.TestCase):
             r3 = b.run('--resume')
             assert_clean(r3.stderr)
             self.assertEqual(r3.returncode, 0, r3.stderr)
-            lines = r3.stdout.splitlines()
-            self.assertEqual(lines, [
-                f'{s2}\t第二个无标题任务\t{b.cwd}',
-                f'{s1}\t老会话标题\t{b.cwd}',
-            ], lines)
+            rows = [json.loads(l) for l in r3.stdout.splitlines()]
+            self.assertEqual([(x['session'], x['title'], x['cwd']) for x in rows], [
+                (s2, '第二个无标题任务', b.cwd),
+                (s1, '老会话标题', b.cwd),
+            ], rows)
+            self.assertTrue(all(isinstance(x['updated_at'], int) and x['updated_at'] > 0 for x in rows), rows)
+            self.assertGreaterEqual(rows[0]['updated_at'], rows[1]['updated_at'])
 
             # `minar --resume <id>` in REPL replays transcript history to stderr; `--rpc` stays quiet on stderr
             res4, _ = b.rpc_turn('continue old', '--resume', s1)
