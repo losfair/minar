@@ -34,6 +34,7 @@
 #define SLOTS 32           /* claude: pending parallel tool_use */
 #define WIN_FALLBACK 200000
 #define BASH_TIMEOUT 120   /* openai Bash auto-background timeout (seconds) */
+#define DIM "\033[38;5;245m"  /* xterm-256 neutral gray (#8a8a8a); readable on dark & light themes */
 #ifndef MINAR_VERSION
 #define MINAR_VERSION "dev"
 #endif
@@ -248,8 +249,8 @@ static void ui_mode(int m) {
         fflush(stderr);
     }
     ui_st = m, ui_nl = 1;
-    if (m == UI_WAIT && ansi) { fputs(MB_CUR_MAX > 1 ? "\033[90m…\033[0m" : "\033[90m...\033[0m", stderr); fflush(stderr); }
-    else if (m == UI_THINK && ansi) { fputs("\033[90;3m", stderr); fflush(stderr); }
+    if (m == UI_WAIT && ansi) { fputs(MB_CUR_MAX > 1 ? DIM "…\033[0m" : DIM "...\033[0m", stderr); fflush(stderr); }
+    else if (m == UI_THINK && ansi) { fputs(DIM "\033[3m", stderr); fflush(stderr); }
 }
 static void break_text(void) {
     if (text.n && text.p[text.n - 1] != '\n') buf_add(&text, "\n", 1);
@@ -257,7 +258,7 @@ static void break_text(void) {
 static void note(const char *fmt, ...) {
     va_list ap;
     ui_mode(UI_IDLE);
-    if (ansi) fputs("\033[90m", stderr);
+    if (ansi) fputs(DIM, stderr);
     fputs("[minar] ", stderr);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -296,7 +297,7 @@ static void show_tool(const char *name, const char *in) {
     ui_mode(UI_IDLE);
     if (n > 120) { n = 120; while (n && ((unsigned char)ci[n] & 0xC0) == 0x80) n--; }
     const char *dot = MB_CUR_MAX > 1 ? "·" : "*";
-    if (ansi) fprintf(stderr, "\033[36m%s\033[0m \033[1;36m%s\033[0m \033[90m%.*s\033[0m\n", dot, name, (int)n, ci);
+    if (ansi) fprintf(stderr, "\033[36m%s\033[0m \033[1;36m%s\033[0m " DIM "%.*s\033[0m\n", dot, name, (int)n, ci);
     else fprintf(stderr, "%s %s: %.*s\n", dot, name, (int)n, ci);
     fflush(stderr);
     free(ci);
@@ -1697,7 +1698,7 @@ static void make_prompt(char *b, size_t sz) {
         fmt_tok(w, sizeof w, win ? win : WIN_FALLBACK);
         snprintf(st, sizeof st, " %s/%s", c, w);
     }
-    snprintf(b, sz, "%c\033[90m%c[%s%s]%c\033[0m%c %c\033[1;36m%c%s%c\033[0m%c ",
+    snprintf(b, sz, "%c" DIM "%c[%s%s]%c\033[0m%c %c\033[1;36m%c%s%c\033[0m%c ",
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, drv->name, st,
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE,
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, MB_CUR_MAX > 1 ? "❯" : ">",
