@@ -1657,17 +1657,16 @@ class T(unittest.TestCase):
         # 6. P2-3: blocking write >64KB pipe buffer is interrupted by SIGINT
         b8 = Box(FAKE_BLOCK_STDIN='1')
         try:
-            p = b8.popen('--rpc')
-            p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'turn', 'params': {'text': 'X' * 130000}}) + '\n')
+            p = b8.popen()
+            p.stdin.write('X' * 130000 + '\n')
             p.stdin.flush()
             b8.wait_ev(ev='waiting')
             time.sleep(0.2)
             p.send_signal(signal.SIGINT)
-            out, err = p.communicate(timeout=5)
+            _, err = p.communicate(timeout=5)
             assert_clean(err)
             self.assertEqual(p.returncode, 0, err)
-            res8 = [json.loads(l) for l in out.splitlines() if l.strip() and json.loads(l).get('id') == 1]
-            self.assertEqual(res8[0]['result']['status'], 'cancelled')
+            self.assertNotIn('retrying in', err)
         finally:
             b8.close()
 
@@ -2840,6 +2839,40 @@ class T(unittest.TestCase):
                 rdy6 = json.loads(r6.stdout.split(b'\n')[0].decode('utf-8'))
                 self.assertEqual(rdy6['params']['type'], 'ready')
         finally: b6.close()
+
+        # 7. SIGINT (Ctrl-C) in --rpc mode terminates promptly both when idle and mid-turn, cleaning up socket/empty session/child
+        b7 = Box()
+        try:
+            p7 = start_rpc(b7)
+            try:
+                recv_until(p7, lambda m: m.get('method') == 'event' and m['params'].get('type') == 'ready')
+                p7.send_signal(signal.SIGINT)
+                p7.wait(timeout=5)
+                self.assertEqual(p7.returncode, -signal.SIGINT)
+                self.assertEqual(b7.sessions(), [])  # 0-byte session unlinked
+            finally:
+                if p7.poll() is None: p7.kill(); p7.wait()
+                for s in (p7.stdin, p7.stdout, p7.stderr):
+                    try: s.close()
+                    except OSError: pass
+            p7b = start_rpc(b7)
+            try:
+                sid7 = recv_until(p7b, lambda m: m.get('method') == 'event' and m['params'].get('type') == 'ready')[-1]['params']['session']
+                send(p7b, {'jsonrpc': '2.0', 'id': 1, 'method': 'turn', 'params': {'text': 'HANG'}})
+                b7.wait_ev(ev='waiting')
+                p7b.send_signal(signal.SIGINT)
+                p7b.wait(timeout=5)
+                self.assertEqual(p7b.returncode, -signal.SIGINT)
+                b7.wait_ev(ev='sigterm', timeout=5)
+                r7 = subprocess.run([MINAR, '--rpc', '--resume', sid7], input='',
+                                    capture_output=True, text=True, env=b7.env, cwd=b7.cwd, timeout=5)
+                self.assertEqual(r7.returncode, 0, r7.stderr)
+            finally:
+                if p7b.poll() is None: p7b.kill(); p7b.wait()
+                for s in (p7b.stdin, p7b.stdout, p7b.stderr):
+                    try: s.close()
+                    except OSError: pass
+        finally: b7.close()
 
 
 if __name__ == '__main__':

@@ -501,6 +501,8 @@ static void on_term(int s) {
     pid_t p = (pid_t)ch_pgid;
     if (p > 0) kill(-p, SIGTERM);
     if (sock_path[0]) unlink(sock_path);
+    struct stat st;
+    if (lock_fd >= 0 && !fstat(lock_fd, &st) && st.st_size == 0) unlink(sess_path);
     signal(s, SIG_DFL);
     raise(s);
 }
@@ -1938,11 +1940,12 @@ static int sess_lock(const char *path, int create) {
 }
 
 static void sess_unlock(void) {
-    if (lock_fd < 0) return;
-    struct stat st;
-    if (!fstat(lock_fd, &st) && st.st_size == 0) unlink(sess_path);
-    close(lock_fd);
+    int fd = lock_fd;
+    if (fd < 0) return;
     lock_fd = -1;
+    struct stat st;
+    if (!fstat(fd, &st) && st.st_size == 0) unlink(sess_path);
+    close(fd);
 }
 
 static int list_sessions(const char *sdir) {
@@ -2191,7 +2194,7 @@ int main(int argc, char **argv) {
     }
 
     struct sigaction sa = {0};
-    sa.sa_handler = on_sigint;
+    sa.sa_handler = rpc_mode ? on_term : on_sigint;
     sigaction(SIGINT, &sa, NULL);
     sa.sa_handler = on_term;
     sigaction(SIGTERM, &sa, NULL);
@@ -2203,7 +2206,7 @@ int main(int argc, char **argv) {
         json_t *rdy = status_json();
         json_object_set_new(rdy, "type", json_string("ready"));
         srv_ev(rdy);
-        while (!steer_eof && !rpc_peer_gone()) { intr = 0; poll_steer(); }
+        while (!steer_eof && !rpc_peer_gone()) poll_steer();
     } else {
         note("session %s%s%s (%s)", sess_id, sess_title ? " — " : "", sess_title ? sess_title : "", drv->name);
         if (isatty(0)) {
