@@ -2824,17 +2824,21 @@ class T(unittest.TestCase):
                         except OSError: pass
             finally: b5.close()
 
-        # 6. P3-8: Non-UTF-8 HOME still emits valid ready frame in --rpc mode
+        # 6. P3-8: Non-UTF-8 HOME still emits valid ready frame in --rpc mode (skip on UTF-8-enforcing FS like macOS APFS)
         b6 = Box()
         try:
             bad_home = os.fsencode(b6.home) + b'/sub_\xff'
-            os.makedirs(bad_home, exist_ok=True)
-            env6 = {os.fsencode(k): os.fsencode(v) for k, v in b6.env.items()}
-            env6[b'HOME'] = bad_home
-            r6 = subprocess.run([MINAR, '--rpc'], input=b'', capture_output=True, env=env6, cwd=b6.cwd, timeout=5)
-            self.assertEqual(r6.returncode, 0, r6.stderr)
-            rdy6 = json.loads(r6.stdout.decode('utf-8').splitlines()[0])
-            self.assertEqual(rdy6['params']['type'], 'ready')
+            try:
+                os.makedirs(bad_home, exist_ok=True)
+            except OSError:
+                bad_home = None
+            if bad_home:
+                env6 = {os.fsencode(k): os.fsencode(v) for k, v in b6.env.items()}
+                env6[b'HOME'] = bad_home
+                r6 = subprocess.run([MINAR, '--rpc'], input=b'', capture_output=True, env=env6, cwd=b6.cwd, timeout=5)
+                self.assertEqual(r6.returncode, 0, r6.stderr)
+                rdy6 = json.loads(r6.stdout.split(b'\n')[0].decode('utf-8'))
+                self.assertEqual(rdy6['params']['type'], 'ready')
         finally: b6.close()
 
 
