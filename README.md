@@ -32,11 +32,11 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 
 ## Use
 
-    minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [-p PROMPT | --rpc]
+    minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [--rpc]
     minar call <tool>                  # payload on stdin (e.g. heredoc <<'EOF')
     minar --source | --version
 
-- `--rpc`: NDJSON JSON-RPC 2.0 over `stdin`/`stdout` (designed for programmatic remote control such as `ssh -T host "cd /proj && minar --rpc"`). Emits a `ready` notification on startup, streams `event` notifications (`post`, `think`, `tool_start`, `tool_end`, `title`, `note`), and accepts methods `turn`, `steer`, `cancel`, `status`, `handoff`, `switch`, and `title` (`steer`/`cancel`/`status` work mid-turn and `cancel`/`status` also work during retry backoff).
+- `--rpc`: NDJSON JSON-RPC 2.0 over `stdin`/`stdout` (designed for programmatic remote control such as `ssh -T host "cd /proj && minar --rpc"`). Emits a `ready` notification on startup, streams `event` notifications (`post`, `think`, `tool_start`, `tool_end`, `title`, `need_human`, `done`, `note`), and accepts methods `turn`, `steer`, `cancel`, `status`, `handoff`, `switch`, and `title` (`title` requires `params.text`; read via `status`). `steer`/`cancel`/`status` work mid-turn, and `cancel`/`status` also work during driver startup handshake and retry backoff. Concurrent `turn` calls are rejected with `-32001` (not queued), and JSON-RPC batch arrays are not supported (`-32600`).
 
 - `--driver openai`: native OpenAI-compatible Chat Completions with reasoning (`reasoning_content` / `reasoning` / `reasoning_details`) + `Bash` tool via `curl` SSE (no extra link deps). Uses `--model`, `OPENAI_BASE_URL` (default `https://api.openai.com/v1`), optional `OPENAI_API_KEY`, and optional `OPENAI_REASONING_EFFORT`. A Bash command still running after `MINAR_BASH_TIMEOUT` seconds (default 120, range 1–86400) is moved to the background (not killed) and its pid and log path are returned to the model.
 - `--resume [ID]`: with `ID`, resume that session in a fresh context window; without `ID`, list saved sessions (`id<TAB>title<TAB>cwd`, newest first).
@@ -61,8 +61,8 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
   - `minar call need_human` — non-blocking pause for a real user decision
     (question on `stdin`, asked visibly via `post` first; the user can answer
     anytime via mid-turn steering); the agent keeps working on unblocked tasks
-    and only pauses for human input when truly blocked (staying alive even in
-    `-p` mode until the human replies and calls `done`, or stdin closes / Ctrl-C).
+    and only pauses for human input when truly blocked (returning control to the
+    REPL or `--rpc` caller until the user replies).
   - `minar call title` — set the session title from `stdin` once the topic is
     clear (collapsed to one line, <=30 chars, trailing `./。` stripped, updates
     terminal title via OSC 0; at most 2 retitles after >=5 user messages, never
@@ -73,15 +73,12 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
     return `{"ok":false,"error":"unknown tool"}` (exit code 1).
   - If a turn ends without `done` or `need_human`, minar nudges the agent to keep
     working (capped at 2 consecutive no-tool nudges and 10 nudges total).
-- `-p` exit codes: `0` = `done`, `1` = failed to exec driver binary, `2` = bad args,
-  `3` = stopped without `done` (unanswered `need_human` EOF or nudge cap reached),
-  `130` = interrupted by Ctrl-C.
 - Automatic recovery: when the agent crashes or stops with a turn error
   (outage, overload, quota exhaustion), minar retries indefinitely with
   exponential backoff (`1s → 2s → 4s → ... → 30m` cap with jitter, resetting
-  to `1s` whenever an attempt completes a tool call; Ctrl-C stops immediately)
+  to `1s` whenever an attempt completes a tool call; Ctrl-C or RPC `cancel` stops immediately)
   and opens a fresh context window via transcript handoff.
-- `-p PROMPT`: one turn, then exit. Without it, an interactive REPL (BSD `libedit`
+- Default mode (without `--rpc`): an interactive REPL (BSD `libedit`
   line editing, UTF-8/CJK backspace, persistent `~/.minar/history`, Tab completion,
   and inline ANSI status prompt preserving native terminal scrollback):
   - `/handoff [prompt]` — next message (or the prompt given) opens a new context window

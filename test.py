@@ -260,6 +260,7 @@ def codex():
     while True:
         m = inp(); meth, mid = m.get('method'), m.get('id')
         if meth == 'initialize':
+            if os.environ.get('FAKE_HS_HANG'): hang()
             if os.environ.get('FAKE_HS_DELAY'):
                 import time; log(ev='hs_wait'); time.sleep(0.35)
             out({'id': mid, 'result': {'userAgent': 'fake'}})
@@ -383,7 +384,9 @@ def agy():
         m = inp(); meth, mid = m.get('method'), m.get('id')
         def ok(r): out({'jsonrpc': '2.0', 'id': mid, 'result': r})
         def upd(u): out({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's-1', 'update': u}})
-        if meth == 'initialize': ok({'protocolVersion': 1})
+        if meth == 'initialize':
+            if os.environ.get('FAKE_HS_HANG'): hang()
+            ok({'protocolVersion': 1})
         elif meth == 'session/new': ok({'sessionId': 's-1'})
         elif meth == 'session/set_model': ok({})
         elif meth == 'session/prompt':
@@ -486,6 +489,16 @@ class Box:
         return subprocess.Popen([MINAR, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, env=self.env, cwd=self.cwd)
 
+    def rpc_turn(self, text, *args, allow_stderr=False):
+        req = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'turn', 'params': {'text': text}}) + '\n'
+        p = self.run('--rpc', *args, stdin=req)
+        assert p.returncode == 0, p.stderr
+        if not allow_stderr: assert p.stderr == '', p.stderr
+        frames = [json.loads(l) for l in p.stdout.splitlines() if l.strip()]
+        res = [x for x in frames if x.get('id') == 1]
+        assert len(res) == 1, frames
+        return res[0]['result'], frames
+
     def events(self, **match):
         if not os.path.exists(self.log): return []
         with open(self.log) as f: evs = [json.loads(l) for l in f]
@@ -570,7 +583,7 @@ class T(unittest.TestCase):
     def test_env_override_kept(self):
         b = Box(DISABLE_AUTO_COMPACT='0', AGY_CLI_AUTO_COMPACT_OVERRIDE='5')
         try:
-            b.run('-p', 'hi')
+            b.run(stdin='hi\n')
             self.assertEqual(b.starts()[0]['env']['DISABLE_AUTO_COMPACT'], '0')
             self.assertEqual(b.starts()[0]['env']['AGY_CLI_AUTO_COMPACT_OVERRIDE'], '5')
         finally: b.close()
@@ -605,7 +618,7 @@ class T(unittest.TestCase):
         self.assertEqual((r[6]['text'], r[6]['ctx'], r[12]['ctx']), ('Hello from codex', 100, 777))
 
     def test_codex_model(self):
-        self.b.run('--driver', 'codex', '--model', 'gpt-x', '-p', 'hi')
+        self.b.run('--driver', 'codex', '--model', 'gpt-x', stdin='hi\n')
         ts = [e['msg'] for e in self.b.events(ev='recv') if e['msg'].get('method') == 'thread/start'][0]
         self.assertEqual(ts['params']['model'], 'gpt-x')
 
@@ -634,33 +647,35 @@ class T(unittest.TestCase):
         self.assertEqual((r[5]['text'], r[10]['ctx']), ('Hello from agy', 4242))
 
     def test_agy_no_model(self):
-        self.b.run('--driver', 'agy', '-p', 'hi')
+        self.b.run('--driver', 'agy', stdin='hi\n')
         self.assertNotIn('session/set_model', [e['msg'].get('method') for e in self.b.events(ev='recv')])
 
     def test_text_blocks_joined_by_newline(self):
         for d in ('claude', 'codex'):
             b = Box()
             try:
-                p = b.run('--driver', d, '-p', 'MULTI')
+                p = b.run('--driver', d, stdin='MULTI\n')
                 self.assertEqual(p.returncode, 0, p.stderr)
                 a = [r for r in b.records() if r['t'] == 'assistant'][0]
                 self.assertEqual(a['text'], 'First.\nSecond\nHello from ' + d)
             finally: b.close()
 
     def test_agy_tool_names(self):
-        self.b.run('--driver', 'agy', '-p', 'AGYNAMES')
+        self.b.run('--driver', 'agy', stdin='AGYNAMES\n')
         tools = [(r['name'], r['in'], r['out']) for r in self.b.records() if r['t'] == 'tool']
         self.assertEqual(tools, [('Bash', 'echo hi', 'hi\n'), ('WebSearch', 'minar', 'no results')])
 
     def test_failed_turn_without_text(self):
-        p = self.b.popen('-p', 'CRASH')
+        p = self.b.popen()
+        p.stdin.write('CRASH\n'); p.stdin.flush()
         self.b.wait_ev(ev='crash')
         time.sleep(0.25)
         p.send_signal(signal.SIGINT)
         _, err = p.communicate(timeout=5)
         assert_clean(err)
-        self.assertEqual(p.returncode, 130)
+        self.assertEqual(p.returncode, 0)
         self.assertIn('claude exited', err)
+        self.assertIn('retry cancelled', err)
         self.assertEqual([r['t'] for r in self.b.records()], ['meta', 'user'])
 
     # --- automatic handoff (pure pointer) ---
@@ -738,37 +753,38 @@ class T(unittest.TestCase):
 
     def test_resume_after_torn_line(self):
         b = self.b
-        b.run('-p', 'hello')
+        b.run(stdin='hello\n')
         sid = b.sessions()[0][:-6]
         path = os.path.join(b.minar, 'sessions', sid + '.jsonl')
         with open(path, 'a') as f: f.write('{"t":"us')        # crash mid-write
-        self.assertEqual(b.run('--resume', sid, '-p', 'again').returncode, 0)
+        self.assertEqual(b.run('--resume', sid, stdin='again\n').returncode, 0)
         with open(path) as f: lines = f.read().split('\n')
         self.assertEqual(lines[5], '{"t":"us')
         self.assertEqual([json.loads(l)['t'] for l in lines[6:] if l], ['meta', 'user', 'host', 'host', 'assistant'])
 
     def test_print_and_resume(self):
         b = self.b
-        p = b.run('-p', 'hello')
+        p = b.run(stdin='hello\n')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout, 'Hello from claude\n')
         sid = b.sessions()[0][:-6]
         self.assertIn(sid, p.stderr)
         self.assertEqual(b.events(ev='eof')[0]['pid'], b.starts()[0]['pid'])
-        p = b.run('--resume', sid, '--driver', 'agy', '-p', 'again')
+        p = b.run('--resume', sid, '--driver', 'agy', stdin='again\n')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(b.sessions(), [sid + '.jsonl'])
         last = b.prompts(b.starts()[1]['pid'])[0]
         self.assertTrue(last.startswith('[minar] New context window for session ' + sid) and last.endswith('---\nagain'))
         self.assertEqual([r['t'] for r in b.records()], ['meta', 'user', 'host', 'host', 'assistant'] * 2)
-        self.assertEqual(b.run('--resume', 'nope', '-p', 'x').returncode, 1)
+        self.assertEqual(b.run('--resume', 'nope', stdin='x\n').returncode, 1)
 
     def test_missing_binary(self):
         b = self.b
         b.env['PATH'] = '/nonexistent'
-        p = b.run('--driver', 'codex', '-p', 'x')
-        self.assertEqual(p.returncode, 1)
+        p = b.run('--driver', 'codex', stdin='x\n')
         self.assertIn('failed to start codex', p.stderr)
+        res, _ = b.rpc_turn('x', '--driver', 'codex', allow_stderr=True)
+        self.assertEqual(res['status'], 'error')
 
     # --- memory and skills pointers ---
 
@@ -777,7 +793,7 @@ class T(unittest.TestCase):
         os.makedirs(self.b.minar, exist_ok=True)
         with open(os.path.join(self.b.minar, 'digest.md'), 'w') as f:
             f.write('# secret digest content that must NOT be auto-injected\n')
-        self.b.run('-p', 'go')
+        self.b.run(stdin='go\n')
         pr = self.b.prompts()[-1]
         self.assertIn('~/.minar/digest.md', pr)
         self.assertIn('~/.minar/projects/<name>.md', pr)
@@ -870,7 +886,7 @@ class T(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
         # Also verify opening header tells the agent about --source
-        r2 = self.b.run('-p', 'hi')
+        r2 = self.b.run(stdin='hi\n')
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn('--source', self.b.prompts()[0])
 
@@ -998,7 +1014,7 @@ class T(unittest.TestCase):
         for drv, expected_think, expected_ans in cases:
             b = Box()
             try:
-                r = b.run('--driver', drv, '-p', 'THINK')
+                r = b.run('--driver', drv, stdin='THINK\n')
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.strip(), expected_ans)
                 self.assertIn(expected_think, r.stderr)
@@ -1111,7 +1127,7 @@ class T(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, out)
 
     def test_invalid_utf8_no_hang(self):
-        p = subprocess.run([MINAR, '-p', b'caf\xe9'], capture_output=True, env=self.b.env, cwd=self.b.cwd, timeout=15)
+        p = subprocess.run([MINAR], input=b'caf\xe9\n', capture_output=True, env=self.b.env, cwd=self.b.cwd, timeout=15)
         err = p.stderr.decode('utf-8', 'replace')
         assert_clean(err)
         self.assertEqual(p.returncode, 0, err)
@@ -1121,7 +1137,7 @@ class T(unittest.TestCase):
         self.assertEqual(users, ['caf\ufffd'])
 
     def test_nul_in_json_frame(self):
-        r = self.b.run('-p', 'NULOUT')
+        r = self.b.run(stdin='NULOUT\n')
         self.assertEqual(r.returncode, 0, r.stderr)
         tools = [x for x in self.b.records() if x['t'] == 'tool']
         self.assertEqual(len(tools), 1)
@@ -1130,7 +1146,7 @@ class T(unittest.TestCase):
     def test_close_child_sigkill_fallback(self):
         b = Box(FAKE_IGNTERM='1')
         try:
-            r = b.run('-p', 'hi')
+            r = b.run(stdin='hi\n')
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn('Hello from claude', r.stdout)
         finally:
@@ -1184,7 +1200,7 @@ class T(unittest.TestCase):
         for drv in ('claude', 'codex', 'agy'):
             b = Box()
             try:
-                r = b.run('--driver', drv, '-p', 'CRASHONCE do task')
+                r = b.run('--driver', drv, stdin='CRASHONCE do task\n')
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
                 self.assertIn('retrying in 1s (attempt 1, handoff', r.stderr)
                 self.assertEqual(r.stdout.strip(), 'Hello from ' + drv)
@@ -1203,7 +1219,7 @@ class T(unittest.TestCase):
         for drv in ('claude', 'codex', 'agy'):
             b = Box()
             try:
-                r = b.run('--driver', drv, '-p', 'ERRONCE do task')
+                r = b.run('--driver', drv, stdin='ERRONCE do task\n')
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
                 self.assertIn('retrying in 1s (attempt 1, handoff', r.stderr)
                 self.assertEqual(r.stdout.strip(), 'Hello from ' + drv)
@@ -1221,13 +1237,14 @@ class T(unittest.TestCase):
         # Infinite retry backs off (1s, then 2s) and Ctrl-C immediately stops during backoff
         b = Box()
         try:
-            p = b.popen('-p', 'CRASH')
+            p = b.popen()
+            p.stdin.write('CRASH\n'); p.stdin.flush()
             b.wait_ev(n=2, ev='crash')
             time.sleep(0.25)
             p.send_signal(signal.SIGINT)
             _, err = p.communicate(timeout=5)
             assert_clean(err)
-            self.assertEqual(p.returncode, 130, err)
+            self.assertEqual(p.returncode, 0, err)
             self.assertIn('retrying in 1s (attempt 1', err)
             self.assertIn('retrying in 2s (attempt 2', err)
             self.assertIn('retry cancelled', err)
@@ -1237,7 +1254,7 @@ class T(unittest.TestCase):
         # Progress (tool call) resets retry count & backoff back to 1s (attempt 1)
         b2 = Box()
         try:
-            r = b2.run('-p', 'PROGCRASH')
+            r = b2.run(stdin='PROGCRASH\n')
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(len(b2.starts()), 4)
             retries = [l for l in r.stderr.splitlines() if 'retrying in ' in l]
@@ -1249,7 +1266,7 @@ class T(unittest.TestCase):
             b2.close()
 
     def test_lone_surrogate_and_blank_line(self):
-        r = self.b.run('-p', 'SURROGATE')
+        r = self.b.run(stdin='SURROGATE\n')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), 'hi')
         tools = [x for x in self.b.records() if x['t'] == 'tool']
@@ -1336,7 +1353,7 @@ class T(unittest.TestCase):
         # 1. Premature stop with tool progress keeps nudging (resetting nudge count) until [done]
         b1 = Box()
         try:
-            r = b1.run('-p', 'NUDGE_PROGRESS')
+            r = b1.run(stdin='NUDGE_PROGRESS\n')
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn('all 3 steps complete', r.stdout)
             self.assertEqual(len(b1.prompts()), 3)
@@ -1346,13 +1363,12 @@ class T(unittest.TestCase):
         finally:
             b1.close()
 
-        # 2. need_human returns non-blocking ack mid-turn; when agent ends turn blocked, -p waits for reply until done
+        # 2. need_human returns control to REPL so the next input answers it in the same window
         b2 = Box()
         try:
-            r = b2.run('-p', 'NEED_HUMAN', stdin='8080\n')
+            r = b2.run(stdin='NEED_HUMAN\n8080\n')
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn('need_human: choose port', r.stderr)
-            self.assertIn('blocked on need_human; waiting for reply', r.stderr)
             self.assertIn('Bound port 8080.', r.stdout)
             self.assertEqual(len(b2.prompts()), 2)
             self.assertEqual(len(b2.starts()), 1)
@@ -1361,25 +1377,28 @@ class T(unittest.TestCase):
         finally:
             b2.close()
 
-        # 3. need_human with closed stdin exits cleanly with rc=3 instead of hanging
+        # 3. need_human in --rpc returns status='need_human' immediately with structured event
         b2e = Box()
         try:
-            r = b2e.run('-p', 'NEED_HUMAN', stdin='')
-            self.assertEqual(r.returncode, 3, r.stderr)
-            self.assertIn('stopped waiting for human input', r.stderr)
+            res, frames = b2e.rpc_turn('NEED_HUMAN')
+            self.assertEqual((res['status'], res['detail']), ('need_human', 'choose port'))
             self.assertEqual(len(b2e.prompts()), 1)
+            nh_evs = [x['params'] for x in frames if x.get('method') == 'event' and x['params'].get('type') == 'need_human']
+            self.assertEqual(nh_evs, [{'type': 'need_human', 'text': 'choose port'}])
         finally:
             b2e.close()
 
-        # 4. Stubborn agent with zero tools stops after 2 consecutive nudges (3 total sends, rc=3)
+        # 4. Stubborn agent with zero tools stops after 2 consecutive nudges (3 total sends, status=incomplete)
         b3 = Box()
         try:
-            r = b3.run('-p', 'STUBBORN')
-            self.assertEqual(r.returncode, 3, r.stderr)
+            r = b3.run(stdin='STUBBORN\n')
+            self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(len(b3.prompts()), 3)
             self.assertIn('nudging (1/2)', r.stderr)
             self.assertIn('nudging (2/2)', r.stderr)
             self.assertNotIn('\x1b[K', r.stderr)
+            res3, _ = b3.rpc_turn('STUBBORN')
+            self.assertEqual(res3['status'], 'incomplete')
         finally:
             b3.close()
 
@@ -1406,12 +1425,13 @@ class T(unittest.TestCase):
         finally:
             b.close()
 
-        # 2. Agent calling need_human and doing unblocked tool work in the SAME turn pauses directly on turn end
+        # 2. Agent calling need_human and doing unblocked tool work in the SAME turn returns control on turn end
         b2 = Box()
         try:
-            r = b2.run('-p', 'NH_WITH_WORK', stdin='8080\n')
+            r = b2.run(stdin='NH_WITH_WORK\n8080\n')
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn('blocked on need_human; waiting for reply', r.stderr)
+            self.assertIn('need_human: which port?', r.stderr)
+            self.assertIn('Bound port 8080.', r.stdout)
             self.assertEqual(len(b2.prompts()), 2)
         finally:
             b2.close()
@@ -1427,7 +1447,7 @@ class T(unittest.TestCase):
         try:
             b4 = Box(TMPDIR=tmpd)
             try:
-                r4 = b4.run('-p', 'hi')
+                r4 = b4.run(stdin='hi\n')
                 self.assertEqual(r4.returncode, 0, r4.stderr)
                 self.assertEqual(os.listdir(tmpd), [])
             finally:
@@ -1436,7 +1456,7 @@ class T(unittest.TestCase):
             os.rmdir(tmpd)
         b4b = Box(TMPDIR='/nonexistent-minar-dir-xyz')
         try:
-            r4b = b4b.run('-p', 'hi')
+            r4b = b4b.run(stdin='hi\n')
             self.assertEqual(r4b.returncode, 0, r4b.stderr)
         finally:
             b4b.close()
@@ -1475,7 +1495,8 @@ class T(unittest.TestCase):
         try:
             b6 = Box(TMPDIR=tmpd6)
             try:
-                p = b6.popen('-p', 'SLOW')
+                p = b6.popen()
+                p.stdin.write('SLOW\n'); p.stdin.flush()
                 b6.wait_ev(ev='waiting')
                 sp = os.path.join(tmpd6, f'minar-{p.pid}.sock')
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1488,7 +1509,8 @@ class T(unittest.TestCase):
                 dt = time.time() - t0
                 s.close()
                 assert_clean(err)
-                self.assertEqual(p.returncode, 130, err)
+                self.assertEqual(p.returncode, 0, err)
+                self.assertIn('interrupting', err)
                 self.assertLess(dt, 1.5, f'SIGINT stalled on slow host client ({dt:.2f}s)')
             finally:
                 b6.close()
@@ -1501,23 +1523,25 @@ class T(unittest.TestCase):
         # 1. P1-1: API error with text must NOT reset backoff (must escalate 1s -> 2s)
         b1 = Box()
         try:
-            p = b1.popen('-p', 'ERRTEXT')
+            p = b1.popen()
+            p.stdin.write('ERRTEXT\n'); p.stdin.flush()
             b1.wait_ev(n=2, ev='start')
             time.sleep(0.35)
             p.send_signal(signal.SIGINT)
             _, err = p.communicate(timeout=5)
             assert_clean(err)
-            self.assertEqual(p.returncode, 130, err)
+            self.assertEqual(p.returncode, 0, err)
             self.assertIn('retrying in 1s (attempt 1', err)
             self.assertIn('retrying in 2s (attempt 2', err)
+            self.assertIn('retry cancelled', err)
         finally:
             b1.close()
 
-        # 2. Proposal A.2: tool-calling loop without host events hits total cap (10 nudges -> rc=3)
+        # 2. Proposal A.2: tool-calling loop without host events hits total cap (10 nudges -> incomplete)
         b4 = Box(FAKE_TOOL_NOTAG='1')
         try:
-            r = b4.run('-p', 'TOOL_NO_TAG')
-            self.assertEqual(r.returncode, 3, r.stderr)
+            res4, _ = b4.rpc_turn('TOOL_NO_TAG')
+            self.assertEqual(res4['status'], 'incomplete')
             self.assertEqual(len(b4.prompts()), 11)   # 1 initial + 10 nudges total cap
         finally:
             b4.close()
@@ -1525,8 +1549,8 @@ class T(unittest.TestCase):
         # 3. P2-4 + P2-5: handoff before nudge preserves original task; piped stderr has no ANSI clear
         b5 = Box(FAKE_WIN='100')
         try:
-            r = b5.run('--handoff-at', '1', '-p', 'STUBBORN ORIG_TASK_42 CTX=500')
-            self.assertEqual(r.returncode, 3, r.stderr)
+            r = b5.run('--handoff-at', '1', stdin='STUBBORN ORIG_TASK_42 CTX=500\n')
+            self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn('\x1b[K', r.stderr)
             sts = b5.starts()
             self.assertGreaterEqual(len(sts), 2)
@@ -1537,7 +1561,8 @@ class T(unittest.TestCase):
         # 4. Proposal E: SIGTERM to minar forwards SIGTERM to child process group
         b6 = Box()
         try:
-            p = b6.popen('-p', 'HANG')
+            p = b6.popen()
+            p.stdin.write('HANG\n'); p.stdin.flush()
             b6.wait_ev(ev='waiting')
             p.send_signal(signal.SIGTERM)
             p.communicate(timeout=5)
@@ -1629,16 +1654,20 @@ class T(unittest.TestCase):
         assert_clean(out)
         self.assertEqual(proc.returncode, 0, out)
 
-        # 6. P2-3: blocking write >64KB pipe buffer is interrupted by SIGINT -> rc=130
+        # 6. P2-3: blocking write >64KB pipe buffer is interrupted by SIGINT
         b8 = Box(FAKE_BLOCK_STDIN='1')
         try:
-            p = b8.popen('-p', 'X' * 130000)
+            p = b8.popen('--rpc')
+            p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'turn', 'params': {'text': 'X' * 130000}}) + '\n')
+            p.stdin.flush()
             b8.wait_ev(ev='waiting')
             time.sleep(0.2)
             p.send_signal(signal.SIGINT)
-            _, err = p.communicate(timeout=5)
+            out, err = p.communicate(timeout=5)
             assert_clean(err)
-            self.assertEqual(p.returncode, 130, err)
+            self.assertEqual(p.returncode, 0, err)
+            res8 = [json.loads(l) for l in out.splitlines() if l.strip() and json.loads(l).get('id') == 1]
+            self.assertEqual(res8[0]['result']['status'], 'cancelled')
         finally:
             b8.close()
 
@@ -1708,7 +1737,7 @@ class T(unittest.TestCase):
             self.assertEqual(r1.returncode, 0, r1.stderr)
             s1 = b.sessions()[0][:-6]
             time.sleep(1.1)  # ensure distinct mtime (1s resolution)
-            r2 = b.run('-p', '第二个无标题任务')
+            r2 = b.run(stdin='第二个无标题任务\n')
             self.assertEqual(r2.returncode, 0, r2.stderr)
             sids = [s[:-6] for s in b.sessions()]
             self.assertEqual(len(sids), 2)
@@ -1723,11 +1752,9 @@ class T(unittest.TestCase):
                 f'{s1}\t老会话标题\t{b.cwd}',
             ], lines)
 
-            # `minar --resume <id>` in REPL replays transcript history to stderr; `-p` mode stays quiet
-            r4 = b.run('--resume', s1, '-p', 'continue old')
-            assert_clean(r4.stderr)
-            self.assertEqual(r4.returncode, 0, r4.stderr)
-            self.assertNotIn('> SET_TITLE:老会话标题', r4.stderr)
+            # `minar --resume <id>` in REPL replays transcript history to stderr; `--rpc` stays quiet on stderr
+            res4, _ = b.rpc_turn('continue old', '--resume', s1)
+            self.assertEqual(res4['status'], 'done')
             p_cont = [p for p in b.prompts() if 'continue old' in p][0]
             self.assertIn(f'New context window for session {s1} ("老会话标题")', p_cont)
 
@@ -1748,7 +1775,7 @@ class T(unittest.TestCase):
         for drv in ('claude', 'codex', 'agy'):
             b = Box()
             try:
-                r = b.run('--driver', drv, '-p', 'MID_HO CTX=750000 long task')
+                r = b.run('--driver', drv, stdin='MID_HO CTX=750000 long task\n')
                 assert_clean(r.stderr)
                 self.assertEqual(r.returncode, 0, f'{drv}: {r.stderr}')
                 self.assertIn('mid-turn; rotating window', r.stderr, drv)
@@ -1766,11 +1793,10 @@ class T(unittest.TestCase):
         # 1b. P2-2: need_human emitted before mid-turn rotation is preserved into the rotated window
         b_nh = Box()
         try:
-            r_nh = b_nh.run('-p', 'MID_HO_NH CTX=750000 task', stdin='8080\n')
-            assert_clean(r_nh.stderr)
-            self.assertEqual(r_nh.returncode, 0, r_nh.stderr)
-            self.assertIn('mid-turn; rotating window', r_nh.stderr)
-            self.assertIn('blocked on need_human; waiting for reply', r_nh.stderr)
+            res_nh, frames_nh = b_nh.rpc_turn('MID_HO_NH CTX=750000 task')
+            self.assertEqual(res_nh['status'], 'need_human')
+            notes = [x['params']['text'] for x in frames_nh if x.get('method') == 'event' and x['params'].get('type') == 'note']
+            self.assertTrue(any('mid-turn; rotating window' in n for n in notes), notes)
         finally:
             b_nh.close()
 
@@ -1780,7 +1806,9 @@ class T(unittest.TestCase):
         try:
             b = Box(TMPDIR=tmpd, FAKE_HS_DELAY='1')
             try:
-                p = b.popen('--driver', 'codex', '-p', 'STUBBORN')
+                p = b.popen('--driver', 'codex', '--rpc')
+                p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'turn', 'params': {'text': 'STUBBORN'}}) + '\n')
+                p.stdin.flush()
                 b.wait_ev(ev='hs_wait')
                 sp = os.path.join(tmpd, f'minar-{p.pid}.sock')
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1789,11 +1817,12 @@ class T(unittest.TestCase):
                 s.sendall(b'{"tool":"done","arg":"STALE-HS"}\n')
                 resp = s.recv(4096)
                 s.close()
-                _, err = p.communicate(timeout=15)
+                out, err = p.communicate(timeout=15)
                 assert_clean(err)
                 self.assertIn(b'no active turn', resp)
-                self.assertEqual(p.returncode, 3, err)
-                self.assertNotIn('STALE-HS', err)
+                res_hs = [json.loads(l) for l in out.splitlines() if l.strip() and json.loads(l).get('id') == 1]
+                self.assertEqual(res_hs[0]['result']['status'], 'incomplete')
+                self.assertNotIn('STALE-HS', out)
             finally:
                 b.close()
         finally:
@@ -1810,15 +1839,16 @@ class T(unittest.TestCase):
             self.assertEqual(r0.returncode, 0, r0.stderr)
             self.assertEqual(b.sessions(), [])
 
-            r1 = b.run('-p', 'first')
+            r1 = b.run(stdin='first\n')
             self.assertEqual(r1.returncode, 0, r1.stderr)
             sid = b.sessions()[0][:-6]
 
             # Hold the session open in a running turn; a second --resume must fail immediately
-            p = b.popen('--resume', sid, '-p', 'SLOW')
+            p = b.popen('--resume', sid)
+            p.stdin.write('SLOW\n'); p.stdin.flush()
             try:
                 b.wait_ev(ev='waiting')
-                r2 = b.run('--resume', sid, '-p', 'concurrent')
+                r2 = b.run('--resume', sid, stdin='concurrent\n')
                 self.assertEqual(r2.returncode, 1, r2.stderr)
                 self.assertIn('already locked', r2.stderr)
             finally:
@@ -1826,7 +1856,7 @@ class T(unittest.TestCase):
                 p.communicate(timeout=10)
 
             # Once released, --resume succeeds again
-            r3 = b.run('--resume', sid, '-p', 'after unlock')
+            r3 = b.run('--resume', sid, stdin='after unlock\n')
             assert_clean(r3.stderr)
             self.assertEqual(r3.returncode, 0, r3.stderr)
         finally:
@@ -1911,7 +1941,7 @@ class T(unittest.TestCase):
             # 1. Normal SSE + reasoning + Bash + minar call done + reasoning_content/details echoed back
             b = Box(OPENAI_BASE_URL=base, OPENAI_API_KEY='sk-test-123', OPENAI_REASONING_EFFORT='medium')
             try:
-                r = b.run('--driver', 'openai', '--model', 'test-r1', '-p', 'do task')
+                r = b.run('--driver', 'openai', '--model', 'test-r1', stdin='do task\n')
                 assert_clean(r.stderr)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.strip(), 'Hello from openai')
@@ -1940,7 +1970,7 @@ class T(unittest.TestCase):
             reqs.clear(); mode.update(kind='retry429', n=0)
             b2 = Box(OPENAI_BASE_URL=base)
             try:
-                r2 = b2.run('--driver', 'openai', '--model', 'test-r1', '-p', 'retry task')
+                r2 = b2.run('--driver', 'openai', '--model', 'test-r1', stdin='retry task\n')
                 assert_clean(r2.stderr)
                 self.assertEqual(r2.returncode, 0, r2.stderr)
                 self.assertIn('HTTP 429', r2.stderr)
@@ -1953,7 +1983,7 @@ class T(unittest.TestCase):
             reqs.clear(); mode.update(kind='mid_ho', n=0)
             b3 = Box(OPENAI_BASE_URL=base)
             try:
-                r3 = b3.run('--driver', 'openai', '--model', 'test-r1', '-p', 'long openai task')
+                r3 = b3.run('--driver', 'openai', '--model', 'test-r1', stdin='long openai task\n')
                 assert_clean(r3.stderr)
                 self.assertEqual(r3.returncode, 0, r3.stderr)
                 self.assertIn('mid-turn; rotating window', r3.stderr)
@@ -1966,12 +1996,12 @@ class T(unittest.TestCase):
             finally:
                 b3.close()
 
-            # 4. Missing --model exits 1 immediately without retry
+            # 4. Missing --model errors immediately without retry
             b4 = Box(OPENAI_BASE_URL=base)
             try:
-                p4 = subprocess.run([MINAR, '--driver', 'openai', '-p', 'hi'], capture_output=True, text=True, env=b4.env, cwd=b4.cwd, timeout=10)
-                self.assertEqual(p4.returncode, 1, p4.stderr)
-                self.assertIn('set --model', p4.stderr)
+                res4, frames4 = b4.rpc_turn('hi', '--driver', 'openai')
+                self.assertEqual(res4['status'], 'error')
+                self.assertTrue(any(x.get('method') == 'event' and 'set --model' in x['params'].get('text', '') for x in frames4), frames4)
             finally:
                 b4.close()
 
@@ -2229,7 +2259,7 @@ class T(unittest.TestCase):
             b = Box(OPENAI_BASE_URL=base)
             try:
                 t0 = time.time()
-                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'bg')
+                r = b.run('--driver', 'openai', '--model', 'm', stdin='bg\n')
                 dt = time.time() - t0
                 assert_clean(r.stderr)
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -2241,7 +2271,7 @@ class T(unittest.TestCase):
             reqs.clear(); mode.update(kind='big_tail_nul', n=0)
             b = Box(OPENAI_BASE_URL=base)
             try:
-                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'big')
+                r = b.run('--driver', 'openai', '--model', 'm', stdin='big\n')
                 assert_clean(r.stderr)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 tout = [m['content'] for m in reqs[1]['messages'] if m['role'] == 'tool'][0]
@@ -2254,7 +2284,7 @@ class T(unittest.TestCase):
             reqs.clear(); mode.update(kind='sig_compat_leak', n=0)
             b = Box(OPENAI_BASE_URL=base)
             try:
-                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'compat')
+                r = b.run('--driver', 'openai', '--model', 'm', stdin='compat\n')
                 assert_clean(r.stderr)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 asst = [m for m in reqs[1]['messages'] if m['role'] == 'assistant'][0]
@@ -2272,7 +2302,7 @@ class T(unittest.TestCase):
             reqs.clear(); mode.update(kind='mid_ho_default', n=0)
             b = Box(OPENAI_BASE_URL=base)
             try:
-                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'midho')
+                r = b.run('--driver', 'openai', '--model', 'm', stdin='midho\n')
                 assert_clean(r.stderr)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn('ctx 150000 >= 150000 mid-turn; rotating window', r.stderr)
@@ -2283,7 +2313,7 @@ class T(unittest.TestCase):
             reqs.clear(); mode.update(kind='retry503', n=0)
             b = Box(OPENAI_BASE_URL=base)
             try:
-                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'r503')
+                r = b.run('--driver', 'openai', '--model', 'm', stdin='r503\n')
                 assert_clean(r.stderr)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn('same window', r.stderr)
@@ -2295,7 +2325,7 @@ class T(unittest.TestCase):
             reqs.clear(); mode.update(kind='post_limit', n=0)
             b = Box(OPENAI_BASE_URL=base)
             try:
-                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'lim')
+                r = b.run('--driver', 'openai', '--model', 'm', stdin='lim\n')
                 assert_clean(r.stderr)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 tout = [m['content'] for m in reqs[1]['messages'] if m['role'] == 'tool'][0]
@@ -2358,7 +2388,7 @@ class T(unittest.TestCase):
             for drv in ('codex', 'agy'):
                 b = Box()
                 try:
-                    r = b.run('--driver', drv, '-p', 'THINK TOOL')
+                    r = b.run('--driver', drv, stdin='THINK TOOL\n')
                     assert_clean(r.stderr)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertNotRegex(r.stderr, r'[^\n][·*] Bash')
@@ -2371,7 +2401,7 @@ class T(unittest.TestCase):
             bg_pid, bg_log = None, None
             try:
                 t0 = time.time()
-                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'slow')
+                r = b.run('--driver', 'openai', '--model', 'm', stdin='slow\n')
                 dt = time.time() - t0
                 assert_clean(r.stderr)
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -2404,7 +2434,7 @@ class T(unittest.TestCase):
             reqs.clear(); mode.update(kind='mid_drop', n=0)
             b = Box(OPENAI_BASE_URL=base)
             try:
-                r = b.run('--driver', 'openai', '--model', 'm', '-p', 'drop')
+                r = b.run('--driver', 'openai', '--model', 'm', stdin='drop\n')
                 assert_clean(r.stderr)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn('same window', r.stderr)
@@ -2493,10 +2523,10 @@ class T(unittest.TestCase):
                     proc._rbuf.extend(chunk)
             raise AssertionError(f'timeout waiting for RPC frame; got {msgs!r}')
 
-        # 0. Conflicting CLI flags rejected with exit 2
+        # 0. Removed -p flag and conflicting CLI flags rejected with exit 2
         b0 = Box()
         try:
-            for bad in (('--rpc', '-p', 'hi'), ('--rpc', '--resume')):
+            for bad in (('-p', 'hi'), ('--rpc', '-p', 'hi'), ('--rpc', '--resume')):
                 r = subprocess.run([MINAR, *bad], capture_output=True, text=True, env=b0.env, cwd=b0.cwd, timeout=5)
                 self.assertEqual(r.returncode, 2, (bad, r.stderr))
         finally: b0.close()
@@ -2514,10 +2544,15 @@ class T(unittest.TestCase):
                 self.assertEqual(rdy['cwd'], b.cwd)
                 self.assertFalse(rdy['in_turn'])
 
-                # JSON-RPC 2.0 error handling + silent notification
+                # JSON-RPC 2.0 error handling: parse error (-32700) vs valid non-object/batch (-32600) + silent notification
                 send(p, '{bad json')
                 m = recv_until(p, lambda x: 'error' in x)[-1]
                 self.assertEqual((m['id'], m['error']['code']), (None, -32700))
+
+                for bad_json in ('1', '"x"', 'null', '[]', '[{"jsonrpc":"2.0","id":1,"method":"status"}]'):
+                    send(p, bad_json)
+                    m = recv_until(p, lambda x: 'error' in x)[-1]
+                    self.assertEqual((m['id'], m['error']['code']), (None, -32600), bad_json)
 
                 send(p, {'jsonrpc': '2.0', 'id': True, 'method': 'status'})
                 m = recv_until(p, lambda x: 'error' in x)[-1]
@@ -2531,22 +2566,36 @@ class T(unittest.TestCase):
                 send(p, {'jsonrpc': '2.0', 'id': 'e2', 'method': 'turn', 'params': []})
                 self.assertEqual(recv_until(p, lambda x: x.get('id') == 'e2')[-1]['error']['code'], -32602)
 
+                send(p, {'jsonrpc': '2.0', 'id': 'e2t', 'method': 'title'})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 'e2t')[-1]['error']['code'], -32602)
+
+                send(p, {'jsonrpc': '2.0', 'id': 'e2t2', 'method': 'title', 'params': {'text': 123}})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 'e2t2')[-1]['error']['code'], -32602)
+
+                send(p, {'jsonrpc': '2.0', 'id': 'e2m', 'method': 'switch', 'params': {'driver': 'claude', 'model': 123}})
+                self.assertEqual(recv_until(p, lambda x: x.get('id') == 'e2m')[-1]['error']['code'], -32602)
+
                 send(p, {'jsonrpc': '2.0', 'id': 'e3', 'method': 'steer', 'params': {'text': 'x'}})
-                self.assertEqual(recv_until(p, lambda x: x.get('id') == 'e3')[-1]['error']['code'], -32002)
+                m = recv_until(p, lambda x: x.get('id') == 'e3')[-1]
+                self.assertEqual((m['error']['code'], m['error']['message']), (-32002, 'no active turn'))
 
                 send(p, {'jsonrpc': '2.0', 'id': 'e4', 'method': 'cancel'})
                 self.assertEqual(recv_until(p, lambda x: x.get('id') == 'e4')[-1]['error']['code'], -32002)
 
-                # Full turn with thinking + tool + post + done
+                # Full turn with thinking + tool + post + structured done event (no exit_code)
                 send(p, {'jsonrpc': '2.0', 'id': 1, 'method': 'turn', 'params': {'text': 'THINK PAR'}})
                 frames = recv_until(p, lambda x: x.get('id') == 1)
                 ev_types = [x['params']['type'] for x in frames if x.get('method') == 'event']
-                for et in ('think', 'tool_start', 'tool_end', 'post', 'note'):
+                for et in ('think', 'tool_start', 'tool_end', 'post', 'done'):
                     self.assertIn(et, ev_types, ev_types)
                 res1 = frames[-1]['result']
-                self.assertEqual((res1['status'], res1['exit_code'], res1['detail']), ('done', 0, 'ok'))
+                self.assertEqual((res1['status'], res1['detail']), ('done', 'ok'))
+                self.assertNotIn('exit_code', res1)
+                self.assertIn('ctx', res1); self.assertIn('tokens', res1)
                 posts = [x['params']['text'] for x in frames if x.get('method') == 'event' and x['params']['type'] == 'post']
                 self.assertIn('Hello from claude', posts)
+                dones = [x['params'] for x in frames if x.get('method') == 'event' and x['params']['type'] == 'done']
+                self.assertEqual(dones, [{'type': 'done', 'text': 'ok'}])
 
                 # Manual title + handoff + switch
                 send(p, {'jsonrpc': '2.0', 'id': 2, 'method': 'title', 'params': {'text': '远程任务。'}})
@@ -2580,35 +2629,43 @@ class T(unittest.TestCase):
                 steers = [e['msg']['params']['input'][0]['text'] for e in b.events(ev='recv') if e['msg'].get('method') == 'turn/steer']
                 self.assertIn('/tmp/check-this', steers, steers)
 
-                # Mid-turn cancel escalation (1st protocol cancel ignored -> 2nd SIGTERM kills)
+                # Mid-turn cancel escalation (1st protocol cancel ignored -> 2nd SIGTERM kills; no REPL Ctrl-C wording)
                 send(p, {'jsonrpc': '2.0', 'id': 9, 'method': 'turn', 'params': {'text': 'HANG'}})
                 b.wait_ev(2, ev='waiting')
                 send(p, {'jsonrpc': '2.0', 'id': 10, 'method': 'cancel'})
-                self.assertEqual(recv_until(p, lambda x: x.get('id') == 10)[-1]['result'], {'ok': True})
+                c10 = recv_until(p, lambda x: x.get('id') == 10)
+                self.assertEqual(c10[-1]['result'], {'ok': True})
+                self.assertFalse(any('Ctrl-C' in x.get('params', {}).get('text', '') for x in c10), c10)
                 time.sleep(0.2)
                 send(p, {'jsonrpc': '2.0', 'id': 11, 'method': 'cancel'})
                 self.assertEqual(recv_until(p, lambda x: x.get('id') == 11)[-1]['result'], {'ok': True})
                 t9 = recv_until(p, lambda x: x.get('id') == 9)[-1]['result']
-                self.assertEqual((t9['status'], t9['exit_code']), ('cancelled', 130))
+                self.assertEqual(t9['status'], 'cancelled')
 
-                # need_human returns immediately to RPC caller; next turn answers it
+                # need_human returns immediately with structured event (no REPL wording)
                 send(p, {'jsonrpc': '2.0', 'id': 12, 'method': 'switch', 'params': {'driver': 'claude'}})
                 recv_until(p, lambda x: x.get('id') == 12)
                 send(p, {'jsonrpc': '2.0', 'id': 13, 'method': 'turn', 'params': {'text': 'NEED_HUMAN'}})
-                t13 = recv_until(p, lambda x: x.get('id') == 13)[-1]['result']
-                self.assertEqual((t13['status'], t13['exit_code']), ('need_human', 0))
-                self.assertTrue(t13['detail'])
+                f13 = recv_until(p, lambda x: x.get('id') == 13)
+                t13 = f13[-1]['result']
+                self.assertEqual((t13['status'], t13['detail']), ('need_human', 'choose port'))
+                self.assertTrue(any(x.get('method') == 'event' and x['params'] == {'type': 'need_human', 'text': 'choose port'} for x in f13), f13)
+                self.assertFalse(any('type anytime' in x.get('params', {}).get('text', '') for x in f13), f13)
 
-                # Retry backoff: status + cancel mid-backoff
+                # Retry backoff: status, steer (distinct error), cancel mid-backoff (no Ctrl-C wording)
                 send(p, {'jsonrpc': '2.0', 'id': 14, 'method': 'turn', 'params': {'text': 'CRASH'}})
-                recv_until(p, lambda x: x.get('method') == 'event' and x['params'].get('type') == 'note'
-                                        and 'retrying in' in x['params']['text'])
+                rb = recv_until(p, lambda x: x.get('method') == 'event' and x['params'].get('type') == 'note'
+                                           and 'retrying in' in x['params']['text'])
+                self.assertNotIn('Ctrl-C', rb[-1]['params']['text'])
                 send(p, {'jsonrpc': '2.0', 'id': 15, 'method': 'status'})
                 self.assertTrue(recv_until(p, lambda x: x.get('id') == 15)[-1]['result']['in_turn'])
+                send(p, {'jsonrpc': '2.0', 'id': '15s', 'method': 'steer', 'params': {'text': 'wait'}})
+                ms = recv_until(p, lambda x: x.get('id') == '15s')[-1]
+                self.assertEqual((ms['error']['code'], ms['error']['message']), (-32002, 'turn is starting or retrying'))
                 send(p, {'jsonrpc': '2.0', 'id': 16, 'method': 'cancel'})
                 self.assertEqual(recv_until(p, lambda x: x.get('id') == 16)[-1]['result'], {'ok': True})
                 t14 = recv_until(p, lambda x: x.get('id') == 14)[-1]['result']
-                self.assertEqual((t14['status'], t14['exit_code']), ('cancelled', 130))
+                self.assertEqual(t14['status'], 'cancelled')
 
                 p.stdin.close()
                 p.wait(timeout=10)
@@ -2731,6 +2788,54 @@ class T(unittest.TestCase):
                     try: s.close()
                     except OSError: pass
         finally: b4.close()
+
+        # 5. P1-1: Hung driver handshake (codex & agy) responds to status/cancel and exits on abrupt peer drop
+        for drv in ('codex', 'agy'):
+            b5 = Box(FAKE_HS_HANG='1')
+            try:
+                p5 = start_rpc(b5, '--driver', drv)
+                try:
+                    recv_until(p5, lambda m: m.get('method') == 'event' and m['params'].get('type') == 'ready')
+                    send(p5, {'jsonrpc': '2.0', 'id': 1, 'method': 'turn', 'params': {'text': 'hi'}})
+                    b5.wait_ev(ev='waiting')
+                    send(p5, {'jsonrpc': '2.0', 'id': 2, 'method': 'status'})
+                    self.assertTrue(recv_until(p5, lambda m: m.get('id') == 2)[-1]['result']['in_turn'])
+                    send(p5, {'jsonrpc': '2.0', 'id': 3, 'method': 'cancel'})
+                    self.assertEqual(recv_until(p5, lambda m: m.get('id') == 3)[-1]['result'], {'ok': True})
+                    self.assertEqual(recv_until(p5, lambda m: m.get('id') == 1)[-1]['result']['status'], 'cancelled')
+                    # Write a title record so the session file is non-empty and preserved for --resume check
+                    send(p5, {'jsonrpc': '2.0', 'id': 't0', 'method': 'title', 'params': {'text': 'hs test'}})
+                    recv_until(p5, lambda m: m.get('id') == 't0')
+                    # Abrupt peer drop during handshake releases flock immediately
+                    send(p5, {'jsonrpc': '2.0', 'id': 4, 'method': 'turn', 'params': {'text': 'hi2'}})
+                    b5.wait_ev(2, ev='waiting')
+                    sid5 = b5.sessions()[0][:-6]
+                    t0 = time.time()
+                    p5.stdin.close(); p5.stdout.close()
+                    p5.wait(timeout=5)
+                    self.assertLess(time.time() - t0, 4.0)
+                    r5 = subprocess.run([MINAR, '--rpc', '--resume', sid5], input='',
+                                        capture_output=True, text=True, env=b5.env, cwd=b5.cwd, timeout=5)
+                    self.assertEqual(r5.returncode, 0, r5.stderr)
+                finally:
+                    if p5.poll() is None: p5.kill(); p5.wait()
+                    for s in (p5.stdin, p5.stdout, p5.stderr):
+                        try: s.close()
+                        except OSError: pass
+            finally: b5.close()
+
+        # 6. P3-8: Non-UTF-8 HOME still emits valid ready frame in --rpc mode
+        b6 = Box()
+        try:
+            bad_home = os.fsencode(b6.home) + b'/sub_\xff'
+            os.makedirs(bad_home, exist_ok=True)
+            env6 = {os.fsencode(k): os.fsencode(v) for k, v in b6.env.items()}
+            env6[b'HOME'] = bad_home
+            r6 = subprocess.run([MINAR, '--rpc'], input=b'', capture_output=True, env=env6, cwd=b6.cwd, timeout=5)
+            self.assertEqual(r6.returncode, 0, r6.stderr)
+            rdy6 = json.loads(r6.stdout.decode('utf-8').splitlines()[0])
+            self.assertEqual(rdy6['params']['type'], 'ready')
+        finally: b6.close()
 
 
 if __name__ == '__main__':
