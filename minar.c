@@ -31,7 +31,7 @@
 
 #define OUT_MAX 32768      /* tool.out kept as head 16 KB + tail 16 KB */
 #define HOST_MAX 262144    /* max bytes for one host event frame */
-#define SLOTS 32           /* claude: pending parallel tool_use */
+#define SLOTS 32           /* claude & acp: pending parallel tool calls */
 #define WIN_FALLBACK 200000
 #define BASH_TIMEOUT 120   /* openai Bash auto-background timeout (seconds) */
 #define DIM "\033[38;5;245m"  /* xterm-256 neutral gray (#8a8a8a); readable on dark & light themes */
@@ -217,7 +217,7 @@ static const unsigned char minar_src[] = {
 static struct {
     pid_t pid; int in; Rd rd;
     long id, turn_req, steer_req;
-    int inflight, turn_done;
+    int turn_done;
     char *thread, *turn, *steer_txt, last_uuid[32];
     Buf steer_q;
 } ch;
@@ -374,7 +374,8 @@ static char *tool_in(json_t *in) {
     if (!s) s = json_string_value(json_object_get(in, "query"));
     if (!s) s = json_string_value(in);
     if (s) return strdup(s);
-    return in ? json_dumps(in, JSON_COMPACT) : strdup("");
+    char *d = in ? json_dumps(in, JSON_COMPACT | JSON_ENCODE_ANY) : NULL;
+    return d ? d : strdup("");
 }
 
 /* Context-window header: system message on openai (msg==NULL), prepended on others. */
@@ -447,7 +448,7 @@ static int spawn(const char **argv, int out_fd) {
     if (p < 0) { close(a[1]); close(b[0]); return -1; }
     ch.pid = p, ch_pgid = (sig_atomic_t)p, ch.in = a[1], ch.rd.fd = b[0];
     ch.rd.len = ch.rd.off = ch.rd.scan = 0;
-    ch.id = ch.turn_req = ch.steer_req = ch.inflight = ch.turn_done = 0;
+    ch.id = ch.turn_req = ch.steer_req = ch.turn_done = 0;
     ch.last_uuid[0] = 0;
     return 0;
 }
@@ -507,7 +508,7 @@ static void close_child(void) {
     last_exit = reap_sub();
     free(ch.thread), free(ch.turn), free(ch.steer_txt), free(ch.steer_q.p);
     ch.thread = ch.turn = ch.steer_txt = NULL, ch.steer_q = (Buf){0};
-    ch.inflight = ch.turn_done = 0, ch.steer_req = 0;
+    ch.turn_done = 0, ch.steer_req = 0;
     slot_flush();
 }
 
@@ -1034,8 +1035,9 @@ static void reverse(json_t *j) {
         json_array_foreach(opts, i, o) {
             const char *k = json_string_value(json_object_get(o, "kind"));
             const char *oid = json_string_value(json_object_get(o, "optionId"));
-            if (eq(k, "allow_always") && oid) { pick = oid; break; }
-            if (!once && k && !strncmp(k, "allow", 5) && oid) once = oid;
+            if (!oid || strlen(oid) > 128) continue;
+            if (eq(k, "allow_always")) { pick = oid; break; }
+            if (!once && k && !strncmp(k, "allow", 5)) once = oid;
         }
         if (!pick) pick = once ? once : jps(json_array_get(opts, 0), "optionId");
         if (pick && strlen(pick) > 128) pick = NULL;
@@ -1202,7 +1204,7 @@ static void cx_steer(const char *t) {
         buf_add(&ch.steer_q, t, strlen(t));
     }
 }
-static void cx_prepend(const char *t) {
+static void steer_prepend(const char *t) {
     Buf b = {0};
     buf_add(&b, t, strlen(t));
     if (ch.steer_q.n) { buf_add(&b, "\n", 1); buf_add(&b, ch.steer_q.p, ch.steer_q.n); }
@@ -1231,7 +1233,7 @@ static int cx_line(json_t *j) {
             char *txt = ch.steer_txt;
             ch.steer_txt = NULL;
             int err = json_object_get(j, "error") != NULL;
-            if (err && txt && !intr_seen) cx_prepend(txt);
+            if (err && txt && !intr_seen) steer_prepend(txt);
             free(txt);
             if (ch.turn_done) return cx_flush(1) ? 0 : 1;
             if (!err) cx_flush(0);
@@ -1315,24 +1317,44 @@ static int acp_start(void) {
         const char *oid = jps(o, "id");
         if (oid && (eq(jps(o, "category"), "model") || eq(oid, "model"))) { mcid = oid; break; }
     }
-    char *model_cfg = mcid ? strdup(mcid) : NULL;
+    json_t *mp = model && ch.thread
+        ? (mcid ? json_pack("{s:s,s:s,s:s}", "sessionId", ch.thread, "configId", mcid, "value", model)
+                : json_pack("{s:s,s:s}", "sessionId", ch.thread, "modelId", model))
+        : NULL;
+    const char *mm = mcid ? "session/set_config_option" : "session/set_model";
     json_decref(r);
-    if (!ch.thread) { free(model_cfg); return -1; }
-    if (model) {
-        r = model_cfg
-            ? rpc_wait(rpc_send("session/set_config_option",
-                                json_pack("{s:s,s:s,s:s}", "sessionId", ch.thread, "configId", model_cfg, "value", model)))
-            : rpc_wait(rpc_send("session/set_model", json_pack("{s:s,s:s}", "sessionId", ch.thread, "modelId", model)));
-        free(model_cfg);
-        if (!r) return -1;
+    if (!ch.thread) { json_decref(mp); return -1; }
+    if (mp) {
+        if (!(r = rpc_wait(rpc_send(mm, mp)))) return -1;
         json_decref(r);
-    } else free(model_cfg);
+    }
     return 0;
 }
 static void acp_send(const char *t) {
-    ch.inflight++;
+    ch.steer_req = 0;
+    free(ch.steer_txt), ch.steer_txt = NULL;
     ch.turn_req = rpc_send("session/prompt", json_pack("{s:s,s:[{s:s,s:s}]}", "sessionId", ch.thread,
                                                        "prompt", "type", "text", "text", t));
+}
+static void acp_steer(const char *t) {
+    if (!ch.steer_req && !ch.steer_q.n) {
+        free(ch.steer_txt);
+        ch.steer_txt = strdup(t);
+        ch.steer_req = rpc_send("session/prompt", json_pack("{s:s,s:[{s:s,s:s}]}", "sessionId", ch.thread,
+                                                            "prompt", "type", "text", "text", t));
+    } else {
+        if (ch.steer_q.n) buf_add(&ch.steer_q, "\n", 1);
+        buf_add(&ch.steer_q, t, strlen(t));
+    }
+}
+static int acp_flush(void) {
+    if (intr_seen || mid_ho || !ch.steer_q.n) return 0;
+    break_text();
+    char *q = ch.steer_q.p;
+    ch.steer_q = (Buf){0};
+    acp_send(q);
+    free(q);
+    return 1;
 }
 static void acp_cancel(void) { rpc_out(0, "session/cancel", json_pack("{s:s}", "sessionId", ch.thread)); }
 static int acp_line(json_t *j) {
@@ -1340,15 +1362,29 @@ static int acp_line(json_t *j) {
     json_t *id = json_object_get(j, "id"), *u = jp(j, "params.update");
     if (id && m) { reverse(j); return 0; }
     if (id) {
+        long rid = json_is_integer(id) ? (long)json_integer_value(id) : 0;
+        if (rid != ch.turn_req && (!ch.steer_req || rid != ch.steer_req)) { rpc_error(j); return 0; }
         if ((u = jp(j, "result.usage"))) {
             win_in += jint(u, "inputTokens") + jint(u, "cachedReadTokens") + jint(u, "cachedWriteTokens");
             win_cached += jint(u, "cachedReadTokens");
             win_out += jint(u, "outputTokens");
         }
-        if (ch.inflight > 0) ch.inflight--;
+        if (ch.steer_req && rid == ch.steer_req) {
+            ch.steer_req = 0;
+            char *txt = ch.steer_txt;
+            ch.steer_txt = NULL;
+            int err = json_object_get(j, "error") != NULL;
+            if (err && txt && !intr_seen) steer_prepend(txt);
+            free(txt);
+            return 0;
+        }
         int err = rpc_error(j);
-        if (ch.inflight > 0) return 0;
-        slot_flush();
+        if (ch.steer_req && !intr_seen && !mid_ho) {
+            ch.turn_req = ch.steer_req, ch.steer_req = 0;
+            free(ch.steer_txt), ch.steer_txt = NULL;
+            return 0;
+        }
+        if (!err && acp_flush()) return 0;
         return err ? 2 : 1;
     }
     if (!eq(m, "session/update")) return 0;
@@ -1379,9 +1415,9 @@ static int acp_line(json_t *j) {
                 log_tool(nm, in, out, 1);
                 free(out), free(in);
                 if (s >= 0) slot_free(s);
-            } else if (tid && *tid) {
+            } else {
                 slot_put(tid, nm, in);
-            } else free(in);
+            }
         } else if (fin) {
             const char *nm = en ? en : (s >= 0 ? slot[s].name : acp_norm_name(jps(u, "kind")));
             if (!nm) nm = "tool";
@@ -1663,9 +1699,9 @@ static int oa_turn(const char *full) {
 static const Driver drivers[6] = {
     {"claude", NULL, cl_start, cl_send, cl_steer, cl_line, cl_cancel},
     {"codex",  NULL, cx_start, cx_send, cx_steer, cx_line, cx_cancel},
-    {"acp",    "",   acp_start, acp_send, acp_send, acp_line, acp_cancel},
-    {"agy",    "agy acp --dangerously-skip-permissions --disable-telemetry", acp_start, acp_send, acp_send, acp_line, acp_cancel},
-    {"vibe",   "vibe-acp", acp_start, acp_send, acp_send, acp_line, acp_cancel},
+    {"acp",    "",   acp_start, acp_send, acp_steer, acp_line, acp_cancel},
+    {"agy",    "exec agy acp --dangerously-skip-permissions --disable-telemetry", acp_start, acp_send, acp_steer, acp_line, acp_cancel},
+    {"vibe",   "exec vibe-acp", acp_start, acp_send, acp_steer, acp_line, acp_cancel},
     {"openai", NULL, NULL, NULL, oa_steer, NULL, oa_cancel},
 };
 

@@ -500,6 +500,20 @@ def vibe_acp():
                 # 3. Single-shot completed tool_call
                 upd({'sessionUpdate': 'tool_call', 'toolCallId': 'vt3', 'title': 'search_web', 'kind': 'search',
                      'status': 'completed', 'rawInput': {'query': 'acp spec'}, 'rawOutput': 'spec-ok'})
+                # 4. F1 regression: pending tool_call with scalar rawInput (42) followed by update without rawInput
+                upd({'sessionUpdate': 'tool_call', 'toolCallId': 'vt4', 'title': 'scalar_t', 'kind': 'other',
+                     'status': 'pending', 'rawInput': 42})
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'vt4', 'status': 'completed', 'rawOutput': 'x'})
+                # 5. P3-1 regression: stray JSON-RPC response with unrelated id must not end turn early
+                out({'jsonrpc': '2.0', 'id': 999999, 'result': {'stopReason': 'end_turn'}})
+            if 'VIBE_STEER_REJECT' in t:
+                upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'working'}})
+                log(ev='waiting')
+                s = inp()
+                assert s.get('method') == 'session/prompt', s
+                out({'jsonrpc': '2.0', 'id': s['id'], 'error': {'code': -32000, 'message': 'TurnAlreadyRunning'}})
+                ok({'stopReason': 'end_turn'})
+                continue
             if 'OPEN_TOOL_CANCEL' in t:
                 upd({'sessionUpdate': 'tool_call', 'toolCallId': 'vopen', 'title': 'bash: sleep', 'kind': 'execute',
                      'status': 'in_progress', 'rawInput': {'command': 'sleep 30'}})
@@ -1396,12 +1410,13 @@ class T(unittest.TestCase):
         finally:
             b2.close()
 
-        # 3. agy P1-4 + P2-5: steer RPC error preserves old turn (1 start, no retry) & separates text blocks in transcript
-        b3, _ = run_pty('agy', 'STEERERR q1', 'try steer', b'part2')
+        # 3. agy/acp steer RPC error preserves old turn AND recovers the refused steer as next prompt (no lost steer)
+        b3, _ = run_pty('agy', 'STEERERR q1', 'try steer', b'Hello from agy')
         try:
             self.assertEqual(len(b3.starts()), 1)
             asst = [x['text'] for x in b3.records() if x['t'] == 'assistant']
-            self.assertEqual(asst, ['part1\npart2'])
+            self.assertEqual(asst, ['part1\npart2\nHello from agy'])
+            self.assertIn('try steer', b3.prompts()[-1])
         finally:
             b3.close()
 
@@ -2974,11 +2989,12 @@ class T(unittest.TestCase):
                        if x.get('method') == 'event' and x['params'].get('type') == 'tool_start']
             tends = [(x['params']['name'], x['params']['input'], x['params']['output']) for x in frames
                      if x.get('method') == 'event' and x['params'].get('type') == 'tool_end']
-            self.assertEqual(tstarts, [('bash: ls', 'ls -la'), ('read_file', ''), ('WebSearch', 'acp spec')])
+            self.assertEqual(tstarts, [('bash: ls', 'ls -la'), ('read_file', ''), ('WebSearch', 'acp spec'), ('scalar_t', '42')])
             self.assertEqual(tends, [
                 ('bash: ls', 'ls -la', '{"stdout":"a.txt\\n","stderr":"","returncode":0}'),
                 ('read_file', 'cat README.md', 'readme body'),
                 ('WebSearch', 'acp spec', 'spec-ok'),
+                ('scalar_t', '42', 'x'),
             ])
             thinks = [x['params']['text'] for x in frames if x.get('method') == 'event' and x['params'].get('type') == 'think']
             self.assertEqual(thinks, ['vibe thought'])
@@ -2986,7 +3002,7 @@ class T(unittest.TestCase):
         finally: b2.close()
 
         # 4. Generic --driver acp via MINAR_ACP_CMD with args + custom category=model configId
-        b3 = Box(MINAR_ACP_CMD='vibe-acp --custom-flag', FAKE_ACP_MODEL_CFG='llm_model')
+        b3 = Box(MINAR_ACP_CMD='exec vibe-acp --custom-flag', FAKE_ACP_MODEL_CFG='llm_model')
         try:
             res, _ = b3.rpc_turn('hi', '--driver', 'acp', '--model', 'm-custom')
             self.assertEqual(res['status'], 'done')
@@ -3035,6 +3051,14 @@ class T(unittest.TestCase):
                 f3 = recv_until(lambda m: m.get('id') == 3)
                 self.assertEqual(f3[-1]['result']['status'], 'done')
                 self.assertEqual(len(b4.starts()), 1)
+                # F3 regression: vibe-acp rejects concurrent mid-turn steer -> minar queues and delivers after active prompt
+                send({'jsonrpc': '2.0', 'id': 31, 'method': 'turn', 'params': {'text': 'VIBE_STEER_REJECT'}})
+                b4.wait_ev(2, ev='waiting')
+                send({'jsonrpc': '2.0', 'id': 32, 'method': 'steer', 'params': {'text': 'PLEASE-ALSO-DO-X'}})
+                self.assertEqual(recv_until(lambda m: m.get('id') == 32)[-1]['result'], {'ok': True})
+                f31 = recv_until(lambda m: m.get('id') == 31)
+                self.assertEqual(f31[-1]['result']['status'], 'done')
+                self.assertEqual(b4.prompts()[-1], 'PLEASE-ALSO-DO-X')
                 # Switch across agy and acp presets via --rpc
                 for i, drv in enumerate(('agy', 'acp'), 4):
                     send({'jsonrpc': '2.0', 'id': i, 'method': 'switch', 'params': {'driver': drv}})
@@ -3049,6 +3073,16 @@ class T(unittest.TestCase):
                     try: s.close()
                     except OSError: pass
         finally: b4.close()
+
+        # 6. F2 regression: preset `exec` prefix ensures agent ignoring EOF+SIGTERM gets SIGKILL with 0 leftover processes
+        b5 = Box(FAKE_IGNTERM='1')
+        try:
+            res5, _ = b5.rpc_turn('hi', '--driver', 'vibe')
+            self.assertEqual(res5['status'], 'done')
+            pid5 = b5.starts()[0]['pid']
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid5, 0)
+        finally: b5.close()
 
 
 if __name__ == '__main__':
