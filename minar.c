@@ -1,4 +1,4 @@
-/* minar: a minimal agent runtime driving claude / codex / agy / openai.
+/* minar: a minimal agent runtime driving claude / codex / acp (agy, vibe) / openai.
  * C11 + POSIX + jansson + libedit.
  * cc -std=c11 -O2 -Wall -Wextra -o minar minar.c -ljansson -ledit */
 #ifdef __APPLE__
@@ -186,15 +186,18 @@ static char *clip(const char *s) {
 
 typedef struct {
     const char *name;
+    const char *acp_cmd;          /* non-NULL for ACP presets ("" = read MINAR_ACP_CMD) */
     int (*start)(void);
     void (*send)(const char *);
     void (*steer)(const char *);
     int (*line)(json_t *);        /* 0 continue, 1 turn done, 2 turn failed */
     void (*cancel)(void);
 } Driver;
-static const Driver drivers[4];
-#define AGY (&drivers[2])
-#define OPENAI (&drivers[3])
+static const Driver drivers[6];
+#define NDRIVERS (sizeof drivers / sizeof drivers[0])
+#define DRIVERS_HELP "claude|codex|acp|agy|vibe|openai"
+#define OPENAI (&drivers[5])
+#define IS_ACP (drv->acp_cmd != NULL)
 
 enum { UI_IDLE, UI_WAIT, UI_THINK };
 enum { EV_NONE, EV_DONE, EV_NEED_HUMAN };
@@ -452,6 +455,18 @@ static int spawn(const char **argv, int out_fd) {
 static void slot_free(int k) {
     free(slot[k].id), free(slot[k].name), free(slot[k].in);
     slot[k].id = slot[k].name = slot[k].in = NULL;
+}
+static int slot_find(const char *id) {
+    if (!id || !*id) return -1;
+    for (int k = 0; k < SLOTS; k++) if (slot[k].id && eq(id, slot[k].id)) return k;
+    return -1;
+}
+static void slot_put(const char *id, const char *name, char *in) {
+    int s = slot_find(id);
+    if (s >= 0) { free(slot[s].name); free(slot[s].in); slot[s].name = strdup(name); slot[s].in = in; return; }
+    for (s = 0; s < SLOTS && slot[s].id; s++) ;
+    if (s == SLOTS || !id || !*id) { log_tool(name, in, "", 0); free(in); return; }
+    slot[s].id = strdup(id), slot[s].name = strdup(name), slot[s].in = in;
 }
 static void slot_flush(void) {
     for (int k = 0; k < SLOTS; k++)
@@ -1002,7 +1017,7 @@ static void send_json(json_t *j) {
 
 static void rpc_out(json_int_t id, const char *method, json_t *params) {
     json_t *m = json_object();
-    if (drv == AGY) json_object_set_new(m, "jsonrpc", json_string("2.0"));
+    if (IS_ACP) json_object_set_new(m, "jsonrpc", json_string("2.0"));
     if (id) json_object_set_new(m, "id", json_integer(id));
     json_object_set_new(m, "method", json_string(method));
     if (params) json_object_set_new(m, "params", params);
@@ -1012,22 +1027,24 @@ static long rpc_send(const char *method, json_t *params) { rpc_out(++ch.id, meth
 
 static void reverse(json_t *j) {
     json_t *id = json_object_get(j, "id"), *m, *o, *opts = jp(j, "params.options");
-    const char *pick = NULL;
+    const char *pick = NULL, *once = NULL;
     size_t i;
     if (!id || (!json_is_integer(id) && (!json_is_string(id) || strlen(json_string_value(id)) > 128))) return;
-    if (drv == AGY && eq(json_string_value(json_object_get(j, "method")), "session/request_permission")) {
+    if (IS_ACP && eq(json_string_value(json_object_get(j, "method")), "session/request_permission")) {
         json_array_foreach(opts, i, o) {
             const char *k = json_string_value(json_object_get(o, "kind"));
-            if (k && !strncmp(k, "allow", 5)) { pick = json_string_value(json_object_get(o, "optionId")); break; }
+            const char *oid = json_string_value(json_object_get(o, "optionId"));
+            if (eq(k, "allow_always") && oid) { pick = oid; break; }
+            if (!once && k && !strncmp(k, "allow", 5) && oid) once = oid;
         }
-        if (!pick) pick = jps(json_array_get(opts, 0), "optionId");
+        if (!pick) pick = once ? once : jps(json_array_get(opts, 0), "optionId");
         if (pick && strlen(pick) > 128) pick = NULL;
         m = json_pack("{s:O,s:{s:{s:s,s:s?}}}", "id", id, "result", "outcome",
                       "outcome", "selected", "optionId", pick);
     } else
         m = json_pack("{s:O,s:{s:i,s:s}}", "id", id, "error", "code", -32601,
                       "message", "Method not found");
-    if (drv == AGY) json_object_set_new(m, "jsonrpc", json_string("2.0"));
+    if (IS_ACP) json_object_set_new(m, "jsonrpc", json_string("2.0"));
     send_json(m);
 }
 
@@ -1090,8 +1107,8 @@ static void cl_tool_result(const char *id, json_t *content) {
         const char *s = json_string_value(json_object_get(c, "text"));
         if (s) buf_fmt(&b, "%s%s", b.n ? "\n" : "", s);
     }
-    for (int k = 0; k < SLOTS; k++)
-        if (slot[k].id && eq(id, slot[k].id)) { log_tool(slot[k].name, slot[k].in, b.p, 1); slot_free(k); break; }
+    int k = slot_find(id);
+    if (k >= 0) { log_tool(slot[k].name, slot[k].in, b.p, 1); slot_free(k); }
     free(b.p);
 }
 static int cl_uuid_seen(json_t *j) {
@@ -1119,12 +1136,7 @@ static int cl_line(json_t *j) {
                 char *in = tool_in(json_object_get(c, "input"));
                 const char *name = jps(c, "name") ? jps(c, "name") : "?";
                 show_tool(name, in);
-                int s = 0;
-                while (s < SLOTS && slot[s].id) s++;
-                if (s == SLOTS) { log_tool(name, in, "", 0); free(in); continue; }
-                slot[s].id = strdup(jps(c, "id") ? jps(c, "id") : "");
-                slot[s].name = strdup(name);
-                slot[s].in = in;
+                slot_put(jps(c, "id"), name, in);
             }
         }
     } else if (eq(t, "user")) {
@@ -1266,32 +1278,66 @@ static int cx_line(json_t *j) {
     return 0;
 }
 
-/* agy: ACP JSON-RPC 2.0. */
-static int ag_start(void) {
-    const char *av[] = {"agy", "acp", "--dangerously-skip-permissions", "--disable-telemetry", NULL};
-    json_t *r;
+/* acp: generic Agent Client Protocol (JSON-RPC 2.0) backend; agy & vibe are presets. */
+static const char *acp_norm_name(const char *name) {
+    if (!name || !*name) return NULL;
+    return eq(name, "run_command") ? "Bash" : eq(name, "search_web") ? "WebSearch" : name;
+}
+static char *acp_tool_out(json_t *u) {
+    json_t *ro = json_object_get(u, "rawOutput"), *c;
+    const char *s = jps(ro, "output");
+    if (!s) s = json_string_value(ro);
+    if (s) return strdup(s);
+    if (ro && !json_is_null(ro)) return json_dumps(ro, JSON_COMPACT | JSON_ENCODE_ANY);
+    Buf b = {0};
+    size_t i;
+    json_array_foreach(json_object_get(u, "content"), i, c) {
+        if (!(s = jps(c, "content.text"))) s = jps(c, "text");
+        if (s && *s) buf_fmt(&b, "%s%s", b.n ? "\n" : "", s);
+    }
+    return b.p ? b.p : strdup("");
+}
+static int acp_start(void) {
+    const char *cmd = *drv->acp_cmd ? drv->acp_cmd : getenv("MINAR_ACP_CMD");
+    if (cmd) while (*cmd == ' ' || *cmd == '\t') cmd++;
+    if (!cmd || !*cmd) { note("acp: set MINAR_ACP_CMD"); last_exit = 127; return -1; }
+    const char *av[] = {"/bin/sh", "-c", cmd, NULL};
+    json_t *r, *o;
+    size_t i;
     if (spawn(av, -1)) return -1;
     if (!(r = rpc_wait(rpc_send("initialize", json_pack("{s:i,s:{}}", "protocolVersion", 1, "clientCapabilities")))))
         return -1;
     json_decref(r);
     if (!(r = rpc_wait(rpc_send("session/new", json_pack("{s:s,s:[]}", "cwd", ccwd, "mcpServers"))))) return -1;
     ch.thread = sdup(jps(r, "result.sessionId"));
+    const char *mcid = NULL;
+    json_array_foreach(jp(r, "result.configOptions"), i, o) {
+        const char *oid = jps(o, "id");
+        if (oid && (eq(jps(o, "category"), "model") || eq(oid, "model"))) { mcid = oid; break; }
+    }
+    char *model_cfg = mcid ? strdup(mcid) : NULL;
     json_decref(r);
-    if (!ch.thread) return -1;
-    if (model && !(r = rpc_wait(rpc_send("session/set_model", json_pack("{s:s,s:s}", "sessionId", ch.thread, "modelId", model)))))
-        return -1;
-    if (model) json_decref(r);
+    if (!ch.thread) { free(model_cfg); return -1; }
+    if (model) {
+        r = model_cfg
+            ? rpc_wait(rpc_send("session/set_config_option",
+                                json_pack("{s:s,s:s,s:s}", "sessionId", ch.thread, "configId", model_cfg, "value", model)))
+            : rpc_wait(rpc_send("session/set_model", json_pack("{s:s,s:s}", "sessionId", ch.thread, "modelId", model)));
+        free(model_cfg);
+        if (!r) return -1;
+        json_decref(r);
+    } else free(model_cfg);
     return 0;
 }
-static void ag_send(const char *t) {
+static void acp_send(const char *t) {
     ch.inflight++;
     ch.turn_req = rpc_send("session/prompt", json_pack("{s:s,s:[{s:s,s:s}]}", "sessionId", ch.thread,
                                                        "prompt", "type", "text", "text", t));
 }
-static void ag_cancel(void) { rpc_out(0, "session/cancel", json_pack("{s:s}", "sessionId", ch.thread)); }
-static int ag_line(json_t *j) {
-    const char *m = json_string_value(json_object_get(j, "method")), *k, *st, *name, *out, *sid;
-    json_t *id = json_object_get(j, "id"), *u = jp(j, "params.update"), *ro;
+static void acp_cancel(void) { rpc_out(0, "session/cancel", json_pack("{s:s}", "sessionId", ch.thread)); }
+static int acp_line(json_t *j) {
+    const char *m = json_string_value(json_object_get(j, "method")), *k, *st, *sid;
+    json_t *id = json_object_get(j, "id"), *u = jp(j, "params.update");
     if (id && m) { reverse(j); return 0; }
     if (id) {
         if ((u = jp(j, "result.usage"))) {
@@ -1300,8 +1346,10 @@ static int ag_line(json_t *j) {
             win_out += jint(u, "outputTokens");
         }
         if (ch.inflight > 0) ch.inflight--;
-        if (rpc_error(j)) return ch.inflight > 0 ? 0 : 2;
-        return ch.inflight > 0 ? 0 : 1;
+        int err = rpc_error(j);
+        if (ch.inflight > 0) return 0;
+        slot_flush();
+        return err ? 2 : 1;
     }
     if (!eq(m, "session/update")) return 0;
     sid = jps(j, "params.sessionId");
@@ -1313,16 +1361,40 @@ static int ag_line(json_t *j) {
     else if (eq(k, "usage_update")) {
         ctx = jint(u, "used");
         if (jint(u, "size")) win = jint(u, "size");
-    } else if (eq(k, "tool_call_update") && (eq(st, "completed") || eq(st, "failed"))) {
-        char *in = tool_in(json_object_get(u, "rawInput")), *dump = NULL;
-        if (!(name = jps(u, "name")) && !(name = jps(u, "title")) && !(name = jps(u, "kind"))) name = "tool";
-        name = eq(name, "run_command") ? "Bash" : eq(name, "search_web") ? "WebSearch" : name;
-        ro = json_object_get(u, "rawOutput");
-        if (!(out = jps(ro, "output")) && !(out = json_string_value(ro)) && ro)
-            out = dump = json_dumps(ro, JSON_COMPACT | JSON_ENCODE_ANY);
-        show_tool(name, in);
-        log_tool(name, in, out, 1);
-        free(in), free(dump);
+    } else if (eq(k, "tool_call") || eq(k, "tool_call_update")) {
+        const char *tid = jps(u, "toolCallId");
+        const char *en = acp_norm_name(jps(u, "name"));
+        if (!en) en = acp_norm_name(jps(u, "title"));
+        json_t *ri = json_object_get(u, "rawInput");
+        int has_ri = ri && !json_is_null(ri) && (!json_is_object(ri) || json_object_size(ri) > 0);
+        int fin = eq(st, "completed") || eq(st, "failed");
+        int s = slot_find(tid);
+        if (eq(k, "tool_call")) {
+            const char *nm = en ? en : acp_norm_name(jps(u, "kind"));
+            if (!nm) nm = "tool";
+            char *in = has_ri ? tool_in(ri) : strdup("");
+            show_tool(nm, in);
+            if (fin) {
+                char *out = acp_tool_out(u);
+                log_tool(nm, in, out, 1);
+                free(out), free(in);
+                if (s >= 0) slot_free(s);
+            } else if (tid && *tid) {
+                slot_put(tid, nm, in);
+            } else free(in);
+        } else if (fin) {
+            const char *nm = en ? en : (s >= 0 ? slot[s].name : acp_norm_name(jps(u, "kind")));
+            if (!nm) nm = "tool";
+            char *in = has_ri ? tool_in(ri) : strdup(s >= 0 ? slot[s].in : "");
+            char *out = acp_tool_out(u);
+            if (s < 0) show_tool(nm, in);
+            log_tool(nm, in, out, 1);
+            free(out), free(in);
+            if (s >= 0) slot_free(s);
+        } else if (s >= 0) {
+            if (en) { free(slot[s].name); slot[s].name = strdup(en); }
+            if (has_ri) { free(slot[s].in); slot[s].in = tool_in(ri); }
+        }
     }
     return 0;
 }
@@ -1588,17 +1660,19 @@ static int oa_turn(const char *full) {
     return rc;
 }
 
-static const Driver drivers[4] = {
-    {"claude", cl_start, cl_send, cl_steer, cl_line, cl_cancel},
-    {"codex", cx_start, cx_send, cx_steer, cx_line, cx_cancel},
-    {"agy", ag_start, ag_send, ag_send, ag_line, ag_cancel},
-    {"openai", NULL, NULL, oa_steer, NULL, oa_cancel},
+static const Driver drivers[6] = {
+    {"claude", NULL, cl_start, cl_send, cl_steer, cl_line, cl_cancel},
+    {"codex",  NULL, cx_start, cx_send, cx_steer, cx_line, cx_cancel},
+    {"acp",    "",   acp_start, acp_send, acp_send, acp_line, acp_cancel},
+    {"agy",    "agy acp --dangerously-skip-permissions --disable-telemetry", acp_start, acp_send, acp_send, acp_line, acp_cancel},
+    {"vibe",   "vibe-acp", acp_start, acp_send, acp_send, acp_line, acp_cancel},
+    {"openai", NULL, NULL, NULL, oa_steer, NULL, oa_cancel},
 };
 
 /* ---------- 5. turns, REPL, main ---------- */
 
 static const Driver *find_driver(const char *n) {
-    for (int i = 0; i < 4; i++) if (eq(n, drivers[i].name)) return &drivers[i];
+    for (size_t i = 0; i < NDRIVERS; i++) if (eq(n, drivers[i].name)) return &drivers[i];
     return NULL;
 }
 
@@ -1767,7 +1841,7 @@ static void status(void) {
 }
 
 static void usage(void) {
-    fputs("usage: minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [--rpc]\n"
+    fputs("usage: minar [--driver " DRIVERS_HELP "] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [--rpc]\n"
           "       minar call <tool> (body on stdin)\n"
           "       minar --source | --version\n"
           "REPL: /handoff [prompt]  /switch <driver> [model]  /title [text]  /status  /quit\n", stderr);
@@ -1834,12 +1908,13 @@ static char *read_line(void) {
 static int comp_mode;             /* 1: /commands, 2: drivers */
 static char *comp_gen(const char *t, int state) {
     static const char *const cmds[] = {"/handoff", "/switch", "/title", "/status", "/quit"};
-    static const char *const drvs[] = {"claude", "codex", "agy", "openai"};
     static size_t idx;
     if (!state) idx = 0;
-    const char *const *list = comp_mode == 2 ? drvs : cmds;
-    size_t lim = comp_mode == 2 ? 4 : 5, n = strlen(t);
-    while (idx < lim) { const char *s = list[idx++]; if (!strncmp(s, t, n)) return strdup(s); }
+    size_t lim = comp_mode == 2 ? NDRIVERS : 5, n = strlen(t);
+    while (idx < lim) {
+        const char *s = comp_mode == 2 ? drivers[idx++].name : cmds[idx++];
+        if (!strncmp(s, t, n)) return strdup(s);
+    }
     return NULL;
 }
 static char **complete(const char *t, int start, int end) {
@@ -2087,7 +2162,7 @@ static void srv_handle(char *l) {
         if (turn_busy) srv_err(id, -32001, "turn already in progress");
         else if (mv && !json_is_string(mv) && !json_is_null(mv)) srv_err(id, -32602, "model must be a string");
         else if (do_switch(params ? jps(params, "driver") : NULL, params ? jps(params, "model") : NULL))
-            srv_err(id, -32602, "unknown driver (use claude|codex|agy|openai)");
+            srv_err(id, -32602, "unknown driver (use " DRIVERS_HELP ")");
         else srv_res(id, json_pack("{s:b,s:s,s:s?}", "ok", 1, "driver", drv->name, "model", model));
     } else if (eq(m, "title")) {
         const char *tx = params ? jps(params, "text") : NULL, *err = NULL;
@@ -2109,7 +2184,7 @@ static int dispatch(char *l) {
         else note("next message opens a new window");
     } else if (!strncmp(l, "/switch", 7) && (!l[7] || l[7] == ' ')) {
         char *d = strtok(l + 7, " \t"), *m = strtok(NULL, " \t");
-        if (do_switch(d, m)) fputs("usage: /switch claude|codex|agy|openai [model]\n", stderr);
+        if (do_switch(d, m)) fputs("usage: /switch " DRIVERS_HELP " [model]\n", stderr);
     } else if (!strncmp(l, "/title", 6) && (!l[6] || l[6] == ' ')) {
         char *rest = l + 6 + strspn(l + 6, " \t");
         if (!*rest) note("title: %s", sess_title ? sess_title : "(untitled)");

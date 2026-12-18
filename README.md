@@ -1,10 +1,10 @@
 # minar
 
-A minimal agent runtime in one C file. It drives `claude`, `codex` or `agy` as
-one resident child process per context window, gives the agent only `Bash` and
-`WebSearch` (no sandbox, no approvals), logs everything to a JSONL transcript,
-and when a window fills up it simply starts a fresh process whose first message
-points at that transcript.
+A minimal agent runtime in one C file. It drives `claude`, `codex`, any ACP
+agent (`acp`, with built-in presets `agy` and `vibe`), or OpenAI-compatible
+endpoints (`openai`) as one resident process/context per context window, logs
+everything to a JSONL transcript, and when a window fills up it simply starts a
+fresh window whose first message points at that transcript.
 
 ## Install
 
@@ -32,9 +32,11 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 
 ## Use
 
-    minar [--driver claude|codex|agy|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [--rpc]
+    minar [--driver claude|codex|acp|agy|vibe|openai] [--model M] [--handoff-at 0.75|TOKENS] [--resume [ID]] [--rpc]
     minar call <tool>                  # payload on stdin (e.g. heredoc <<'EOF')
     minar --source | --version
+
+- `--driver acp` (presets `--driver agy`, `--driver vibe`): generic Agent Client Protocol (ACP JSON-RPC 2.0) backend. For `--driver acp`, set `MINAR_ACP_CMD` to the shell command that launches the ACP server (e.g. `MINAR_ACP_CMD="vibe-acp"` or `MINAR_ACP_CMD="gemini --experimental-acp"`). `--driver agy` (`agy acp --dangerously-skip-permissions --disable-telemetry`) and `--driver vibe` (`vibe-acp`) are built-in presets on the same ACP driver. Model selection negotiates `session/set_config_option` (`category`/`id == "model"`) when advertised by `session/new` and falls back to `session/set_model`; `session/request_permission` auto-approves preferring `allow_always` (then `allow_once`).
 
 - `--rpc`: NDJSON JSON-RPC 2.0 over `stdin`/`stdout`, delimited strictly by `\n` bytes (designed for programmatic remote control such as `ssh -T host "cd /proj && minar --rpc"`; clients should split frames on `\n`, not Unicode line separators, and use `--rpc` rather than REPL process exit codes for programmatic outcomes). Emits a `ready` notification on startup, streams `event` notifications (`post`, `think`, `tool_start`, `tool_end`, `title`, `need_human`, `done`, `note`; `done.text` and `turn` result `detail` may be `null`), and accepts methods `turn`, `steer`, `cancel`, `status`, `handoff`, `switch`, and `title` (`title` requires `params.text`; read via `status`). `steer`/`cancel`/`status` work mid-turn, and `cancel`/`status` also work during driver startup handshake and retry backoff. Concurrent `turn` calls are rejected with `-32001` (not queued), and JSON-RPC batch arrays are not supported (`-32600`).
 

@@ -455,7 +455,63 @@ def agy():
             ok({'stopReason': 'end_turn', 'usage': {
                 'inputTokens': n, 'cachedReadTokens': n * 6, 'cachedWriteTokens': n * 2, 'outputTokens': 11, 'totalTokens': n * 9 + 11}})
 
-{'claude': claude, 'codex': codex, 'agy': agy}[drv]()
+def vibe_acp():
+    cfg_id = os.environ.get('FAKE_ACP_MODEL_CFG', 'model')
+    while True:
+        m = inp(); meth, mid = m.get('method'), m.get('id')
+        def ok(r): out({'jsonrpc': '2.0', 'id': mid, 'result': r})
+        def upd(u): out({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'v-1', 'update': u}})
+        if meth == 'initialize':
+            if os.environ.get('FAKE_HS_HANG'): hang()
+            ok({'protocolVersion': 1})
+        elif meth == 'session/new':
+            # Mirror real mistral-vibe: sends an initial usage_update before returning NewSessionResponse
+            upd({'sessionUpdate': 'usage_update', 'used': 0, 'size': WIN})
+            ok({'sessionId': 'v-1',
+                'modes': {'currentModeId': 'default', 'availableModes': [{'id': 'default', 'name': 'Default'}]},
+                'configOptions': [{'id': cfg_id, 'name': 'Model', 'category': 'model', 'type': 'select',
+                                   'currentValue': 'devstral-2', 'options': []}]})
+        elif meth == 'session/set_config_option': ok({'configOptions': []})
+        elif meth == 'session/set_model':
+            out({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': 'session/set_model not supported'}})
+        elif meth == 'session/prompt':
+            t = m['params']['prompt'][0]['text']; n = ctx_of(t)
+            out({'jsonrpc': '2.0', 'id': 600, 'method': 'session/request_permission', 'params': {'options': [
+                {'optionId': 'allow_once', 'kind': 'allow_once'},
+                {'optionId': 'allow_always', 'kind': 'allow_always'},
+                {'optionId': 'allow_always_permanent', 'kind': 'allow_always'},
+                {'optionId': 'reject_once', 'kind': 'reject_once'}]}}); inp()
+            if 'VIBE_TOOLS' in t:
+                # 1. Two-phase tool_call -> in_progress -> completed with title=None, rawInput=None (real vibe-acp shape)
+                upd({'sessionUpdate': 'tool_call', 'toolCallId': 'vt1', 'title': 'bash: ls', 'kind': 'execute',
+                     'status': 'pending', 'rawInput': {'command': 'ls -la'}})
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'vt1', 'kind': 'execute',
+                     'status': 'in_progress', 'title': None, 'rawInput': None})
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'vt1', 'kind': 'execute',
+                     'status': 'completed', 'title': None, 'rawInput': None,
+                     'rawOutput': {'stdout': 'a.txt\n', 'stderr': '', 'returncode': 0}})
+                # 2. Streaming rawInput filled on in_progress + content-only output (rawOutput=None)
+                upd({'sessionUpdate': 'tool_call', 'toolCallId': 'vt2', 'title': 'read_file', 'kind': 'read',
+                     'status': 'pending', 'rawInput': {}})
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'vt2', 'status': 'in_progress',
+                     'rawInput': {'command': 'cat README.md'}})
+                upd({'sessionUpdate': 'tool_call_update', 'toolCallId': 'vt2', 'status': 'completed',
+                     'rawOutput': None, 'content': [{'type': 'content', 'content': {'type': 'text', 'text': 'readme body'}}]})
+                # 3. Single-shot completed tool_call
+                upd({'sessionUpdate': 'tool_call', 'toolCallId': 'vt3', 'title': 'search_web', 'kind': 'search',
+                     'status': 'completed', 'rawInput': {'query': 'acp spec'}, 'rawOutput': 'spec-ok'})
+            if 'OPEN_TOOL_CANCEL' in t:
+                upd({'sessionUpdate': 'tool_call', 'toolCallId': 'vopen', 'title': 'bash: sleep', 'kind': 'execute',
+                     'status': 'in_progress', 'rawInput': {'command': 'sleep 30'}})
+                log(ev='waiting'); inp(); ok({'stopReason': 'cancelled'}); continue
+            reply('Hello from vibe', 'ok')
+            upd({'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'vibe thought'}})
+            upd({'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Hello from vibe'}})
+            upd({'sessionUpdate': 'usage_update', 'used': n, 'size': WIN})
+            ok({'stopReason': 'end_turn', 'usage': {
+                'inputTokens': n, 'cachedReadTokens': 0, 'cachedWriteTokens': 0, 'outputTokens': 9}})
+
+{'claude': claude, 'codex': codex, 'agy': agy, 'vibe-acp': vibe_acp}[drv]()
 '''
 
 
@@ -471,7 +527,7 @@ class Box:
         fake = os.path.join(bindir, 'fake.py')
         with open(fake, 'w') as f: f.write('#!' + sys.executable + '\n' + FAKE)
         os.chmod(fake, 0o755)
-        for n in ('claude', 'codex', 'agy'): os.symlink(fake, os.path.join(bindir, n))
+        for n in ('claude', 'codex', 'agy', 'vibe-acp'): os.symlink(fake, os.path.join(bindir, n))
         self.env = dict(os.environ, HOME=self.home, PATH=bindir + ':/usr/bin:/bin', FAKE_LOG=self.log, MY_VAR='kept')
         for k in ('DISABLE_AUTO_COMPACT', 'AGY_CLI_AUTO_COMPACT_OVERRIDE'): self.env.pop(k, None)
         self.env.update(env)
@@ -2875,6 +2931,124 @@ class T(unittest.TestCase):
                     try: s.close()
                     except OSError: pass
         finally: b7.close()
+
+    def test_acp_generic_and_vibe(self):
+        import select
+        # 1. --driver acp without MINAR_ACP_CMD (or whitespace) fails immediately with no retry
+        for bad_cmd in (None, '', '   \t '):
+            b0 = Box()
+            if bad_cmd is None: b0.env.pop('MINAR_ACP_CMD', None)
+            else: b0.env['MINAR_ACP_CMD'] = bad_cmd
+            try:
+                res, frames = b0.rpc_turn('hi', '--driver', 'acp')
+                self.assertEqual(res['status'], 'error')
+                notes = [x['params']['text'] for x in frames if x.get('method') == 'event' and x['params'].get('type') == 'note']
+                self.assertTrue(any('set MINAR_ACP_CMD' in n for n in notes), notes)
+                self.assertFalse(any('retrying in' in n for n in notes), notes)
+            finally: b0.close()
+
+        # 2. --driver acp with missing binary exits 127 immediately with no retry
+        b1 = Box(MINAR_ACP_CMD='nonexistent-acp-server-xyz')
+        try:
+            res, frames = b1.rpc_turn('hi', '--driver', 'acp', allow_stderr=True)
+            self.assertEqual(res['status'], 'error')
+            notes = [x['params']['text'] for x in frames if x.get('method') == 'event' and x['params'].get('type') == 'note']
+            self.assertFalse(any('retrying in' in n for n in notes), notes)
+        finally: b1.close()
+
+        # 3. --driver vibe preset: vibe-acp, configOptions model negotiation, allow_always preference, two-phase/streaming/single-shot tools
+        b2 = Box()
+        try:
+            res, frames = b2.rpc_turn('VIBE_TOOLS CTX=333', '--driver', 'vibe', '--model', 'devstral-2')
+            self.assertEqual(res['status'], 'done')
+            st = b2.starts()
+            self.assertEqual(len(st), 1)
+            self.assertEqual((st[0]['drv'], st[0]['argv']), ('vibe-acp', []))
+            msgs = [e['msg'] for e in b2.events(ev='recv')]
+            self.assertEqual([m.get('method') for m in msgs[:3]], ['initialize', 'session/new', 'session/set_config_option'])
+            self.assertEqual(msgs[2]['params'], {'sessionId': 'v-1', 'configId': 'model', 'value': 'devstral-2'})
+            perm = [m for m in msgs if m.get('id') == 600]
+            self.assertEqual(perm[0]['result']['outcome'], {'outcome': 'selected', 'optionId': 'allow_always'})
+            # Verify live tool_start + tool_end events (each tool started once, completed once with preserved title/input/output)
+            tstarts = [(x['params']['name'], x['params']['input']) for x in frames
+                       if x.get('method') == 'event' and x['params'].get('type') == 'tool_start']
+            tends = [(x['params']['name'], x['params']['input'], x['params']['output']) for x in frames
+                     if x.get('method') == 'event' and x['params'].get('type') == 'tool_end']
+            self.assertEqual(tstarts, [('bash: ls', 'ls -la'), ('read_file', ''), ('WebSearch', 'acp spec')])
+            self.assertEqual(tends, [
+                ('bash: ls', 'ls -la', '{"stdout":"a.txt\\n","stderr":"","returncode":0}'),
+                ('read_file', 'cat README.md', 'readme body'),
+                ('WebSearch', 'acp spec', 'spec-ok'),
+            ])
+            thinks = [x['params']['text'] for x in frames if x.get('method') == 'event' and x['params'].get('type') == 'think']
+            self.assertEqual(thinks, ['vibe thought'])
+            self.assertEqual(res['ctx'], 333)
+        finally: b2.close()
+
+        # 4. Generic --driver acp via MINAR_ACP_CMD with args + custom category=model configId
+        b3 = Box(MINAR_ACP_CMD='vibe-acp --custom-flag', FAKE_ACP_MODEL_CFG='llm_model')
+        try:
+            res, _ = b3.rpc_turn('hi', '--driver', 'acp', '--model', 'm-custom')
+            self.assertEqual(res['status'], 'done')
+            self.assertEqual((b3.starts()[0]['drv'], b3.starts()[0]['argv']), ('vibe-acp', ['--custom-flag']))
+            set_cfg = [e['msg'] for e in b3.events(ev='recv') if e['msg'].get('method') == 'session/set_config_option']
+            self.assertEqual(len(set_cfg), 1)
+            self.assertEqual(set_cfg[0]['params'], {'sessionId': 'v-1', 'configId': 'llm_model', 'value': 'm-custom'})
+        finally: b3.close()
+
+        # 5. Cancelled turn with open tool_call flushes slot cleanly and reuses resident process + --rpc switch between acp/agy/vibe
+        b4 = Box(MINAR_ACP_CMD='vibe-acp')
+        try:
+            p = subprocess.Popen([MINAR, '--rpc', '--driver', 'vibe'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, env=b4.env, cwd=b4.cwd, bufsize=0)
+            p._rb = bytearray()
+            def send(o): p.stdin.write((json.dumps(o) + '\n').encode()); p.stdin.flush()
+            def recv_until(pred, timeout=10.0):
+                fd, msgs, end = p.stdout.fileno(), [], time.time() + timeout
+                while time.time() < end:
+                    while b'\n' in p._rb:
+                        nl = p._rb.index(b'\n')
+                        line = bytes(p._rb[:nl]); del p._rb[:nl + 1]
+                        if not line.strip(): continue
+                        m = json.loads(line.decode('utf-8'))
+                        msgs.append(m)
+                        if pred(m): return msgs
+                    r, _, _ = select.select([fd], [], [], min(0.1, max(0.01, end - time.time())))
+                    if r:
+                        c = os.read(fd, 4096)
+                        if not c: break
+                        p._rb.extend(c)
+                raise AssertionError(f'timeout; got {msgs!r}')
+            try:
+                recv_until(lambda m: m.get('method') == 'event' and m['params'].get('type') == 'ready')
+                send({'jsonrpc': '2.0', 'id': 1, 'method': 'turn', 'params': {'text': 'OPEN_TOOL_CANCEL'}})
+                b4.wait_ev(ev='waiting')
+                send({'jsonrpc': '2.0', 'id': 2, 'method': 'cancel'})
+                recv_until(lambda m: m.get('id') == 2)
+                f1 = recv_until(lambda m: m.get('id') == 1)
+                self.assertEqual(f1[-1]['result']['status'], 'cancelled')
+                # Open tool slot flushed on turn end (output="")
+                self.assertTrue(any(x.get('method') == 'event' and x['params'].get('type') == 'tool_end'
+                                    and x['params']['name'] == 'bash: sleep' for x in f1), f1)
+                # Next turn reuses the same resident vibe-acp process cleanly
+                send({'jsonrpc': '2.0', 'id': 3, 'method': 'turn', 'params': {'text': 'next'}})
+                f3 = recv_until(lambda m: m.get('id') == 3)
+                self.assertEqual(f3[-1]['result']['status'], 'done')
+                self.assertEqual(len(b4.starts()), 1)
+                # Switch across agy and acp presets via --rpc
+                for i, drv in enumerate(('agy', 'acp'), 4):
+                    send({'jsonrpc': '2.0', 'id': i, 'method': 'switch', 'params': {'driver': drv}})
+                    sw = recv_until(lambda m: m.get('id') == i)[-1]['result']
+                    self.assertEqual(sw['driver'], drv)
+                p.stdin.close(); p.wait(timeout=10)
+                err = p.stderr.read().decode('utf-8', 'replace')
+                assert_clean(err); self.assertEqual(err, '')
+            finally:
+                if p.poll() is None: p.kill(); p.wait()
+                for s in (p.stdin, p.stdout, p.stderr):
+                    try: s.close()
+                    except OSError: pass
+        finally: b4.close()
 
 
 if __name__ == '__main__':
