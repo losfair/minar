@@ -1915,11 +1915,16 @@ static void make_prompt(char *b, size_t sz) {
         fmt_tok(w, sizeof w, win ? win : WIN_FALLBACK);
         snprintf(st, sizeof st, " %s/%s", c, w);
     }
+#ifdef __OpenBSD__
+    /* OpenBSD libedit calls EL_PROMPT instead of EL_PROMPT_ESC, stripping ESC in prompt strings. */
+    snprintf(b, sz, "[%s%s] %s ", drv->name, st, MB_CUR_MAX > 1 ? "❯" : ">");
+#else
     snprintf(b, sz, "%c" DIM "%c[%s%s]%c\033[0m%c %c\033[1;36m%c%s%c\033[0m%c ",
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, drv->name, st,
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE,
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE, MB_CUR_MAX > 1 ? "❯" : ">",
              RL_PROMPT_START_IGNORE, RL_PROMPT_END_IGNORE);
+#endif
 }
 
 static char *read_line(void) {
