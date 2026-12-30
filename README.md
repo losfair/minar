@@ -16,7 +16,7 @@ Set `MINAR_INSTALL_DIR` (default `~/.local/bin`, or `/usr/local/bin` as root) or
 
 ## Build
 
-Needs a C11 compiler, jansson, and libedit (`apt install libjansson-dev libedit-dev`; macOS ships libedit).
+Needs a C11 compiler, jansson, and libedit (`apt install libjansson-dev libedit-dev`; macOS ships libedit; OpenBSD ships libedit/readline headers: `pkg_add jansson gmake` then `gmake`).
 
     make                # embeds comment-stripped, compacted minar.c for `minar --source`
     make test           # mock tests, plain and ASan/UBSan builds

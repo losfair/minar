@@ -1,8 +1,14 @@
 CC ?= cc
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),OpenBSD)
+CPPFLAGS ?= $(shell pkg-config --cflags jansson 2>/dev/null || echo -I/usr/local/include)
+LDLIBS ?= $(shell pkg-config --libs jansson 2>/dev/null || echo -L/usr/local/lib -ljansson) -ledit -lcurses
+else
 CPPFLAGS ?=
+LDLIBS ?= -ljansson -ledit
+endif
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
 LDFLAGS ?=
-LDLIBS ?= -ljansson -ledit
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 ASAN_CFLAGS = -std=c11 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror
 .DEFAULT_GOAL := minar

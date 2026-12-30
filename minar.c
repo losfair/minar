@@ -5,9 +5,11 @@
 #define _DARWIN_C_SOURCE
 #include <mach-o/dyld.h>
 #endif
+#ifdef __OpenBSD__
+#define _BSD_SOURCE
+#endif
 #define _XOPEN_SOURCE 700
 #include <dirent.h>
-#include <editline/readline.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jansson.h>
@@ -28,6 +30,12 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__has_include) && !__has_include(<editline/readline.h>)
+#include <readline/readline.h>
+#include <readline/history.h>
+#else
+#include <editline/readline.h>
+#endif
 
 #define OUT_MAX 32768      /* tool.out kept as head 16 KB + tail 16 KB */
 #define HOST_MAX 262144    /* max bytes for one host event frame */
@@ -2280,7 +2288,7 @@ int main(int argc, char **argv) {
     setenv("DISABLE_AUTO_COMPACT", "1", 0);
     setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "1000000", 0);
     if (geteuid() == 0) setenv("IS_SANDBOX", "1", 0);
-    if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, ".");
+    if (!getcwd(cwd, sizeof cwd)) memcpy(cwd, ".", 2);
     ccwd = utf8_clean(cwd);
 
     char *root = cat(home, "/.minar"), *sdir = cat(root, "/sessions/"), id[64];
