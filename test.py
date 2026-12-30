@@ -793,6 +793,42 @@ class T(unittest.TestCase):
             self.assertIn('ctx 150000 >= 150000', p.stderr)
         finally: b.close()
 
+    def test_context_window_env(self):
+        # 1. Overrides driver-reported window (FAKE_WIN=1000000 -> 10000 -> handoff at 7500)
+        b = Box(FAKE_WIN='1000000', MINAR_CONTEXT_WINDOW='10000')
+        try:
+            p = self.repl(['/status', 'CTX=7499', 'CTX=7500', 'next'], b=b)
+            self.assertIn('handoff at 7500 window 10000', p.stderr)
+            self.check_handoff(b, 2, b.sessions()[0][:-6])
+            self.assertIn('ctx 7500 >= 7500', p.stderr)
+        finally: b.close()
+        # 2. Applies immediately on --driver openai in --rpc ready/status (even before turn 1)
+        b2 = Box(MINAR_CONTEXT_WINDOW='128000')
+        try:
+            p2 = subprocess.run([MINAR, '--rpc', '--driver', 'openai', '--model', 'm'],
+                                input='{"jsonrpc":"2.0","id":1,"method":"status"}\n',
+                                text=True, capture_output=True, env=b2.env, cwd=b2.cwd, timeout=10)
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            frames = [json.loads(l) for l in p2.stdout.splitlines() if l.strip()]
+            rdy = [f['params'] for f in frames if f.get('method') == 'event' and f['params'].get('type') == 'ready'][0]
+            st = [f['result'] for f in frames if f.get('id') == 1][0]
+            for obj in (rdy, st):
+                self.assertEqual(obj['window'], 128000)
+                self.assertEqual(obj['handoff_at'], 96000)
+        finally: b2.close()
+        # 3. Invalid MINAR_CONTEXT_WINDOW is ignored and falls back cleanly
+        for bad in ('0', '-100', '128k', '99999999999999999999999'):
+            b3 = Box(MINAR_CONTEXT_WINDOW=bad)
+            try:
+                p3 = subprocess.run([MINAR, '--rpc', '--driver', 'openai', '--model', 'm'],
+                                    input='{"jsonrpc":"2.0","id":1,"method":"status"}\n',
+                                    text=True, capture_output=True, env=b3.env, cwd=b3.cwd, timeout=10)
+                self.assertEqual(p3.returncode, 0, p3.stderr)
+                st = [json.loads(l)['result'] for l in p3.stdout.splitlines() if '"id":1' in l or '"id": 1' in l][0]
+                self.assertEqual(st['window'], 0)
+                self.assertEqual(st['handoff_at'], 150000)
+            finally: b3.close()
+
     # --- REPL commands, -p, --resume ---
 
     def test_handoff_switch_status_quit(self):

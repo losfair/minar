@@ -45,11 +45,7 @@ and, as root, `IS_SANDBOX=1` when they are not already set.
 - `--source`: print the embedded comment-stripped, whitespace-compacted `minar.c`
   so the agent can inspect its own runtime on demand via `Bash` (0 context cost otherwise).
 - No `--model`: each agent's default model.
-- `--handoff-at`: below 1 it is a fraction of the window the agent reports
-  (200000 if it reports none; the openai driver never reports one); 1 or more
-  is an absolute token count. When context
-  reaches it (at turn end **or mid-turn** during long multi-step turns), minar
-  cancels cleanly and opens a fresh context window to continue seamlessly.
+- `--handoff-at`: below 1 it is a fraction of the context window (`MINAR_CONTEXT_WINDOW` if set, else the window reported by the agent, else `200000` fallback — useful for `openai` or ACP agents that do not report window size, or to override any driver's reported window); 1 or more is an absolute token count. When context reaches it (at turn end **or mid-turn** during long multi-step turns), minar cancels cleanly and opens a fresh context window to continue seamlessly.
 - `call`: generic host-tool RPC client invoked by the agent via `Bash` to call
   host tools over a local `AF_UNIX` socket (`MINAR_SOCK`, auto-injected with
   `MINAR_BIN`). Payloads are always passed on `stdin` (e.g. `minar call post <<'EOF'`);

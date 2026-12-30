@@ -328,8 +328,18 @@ static void emit_title(const char *t, int manual) {
 }
 static void add_text(const char *s) { if (s) buf_add(&text, s, strlen(s)); }
 static void add_block(const char *s) { if (s && *s) { break_text(); add_text(s); } }
+static long long cur_win(void) {
+    const char *s = getenv("MINAR_CONTEXT_WINDOW");
+    if (s && *s) {
+        char *e = NULL;
+        errno = 0;
+        long long v = strtoll(s, &e, 10);
+        if (!errno && e && !*e && v > 0 && v <= (1LL << 50)) return v;
+    }
+    return win;
+}
 static long long limit(void) {
-    long long base = win ? win : WIN_FALLBACK;
+    long long w = cur_win(), base = w ? w : WIN_FALLBACK;
     return handoff_at < 1.0 ? (long long)(base * handoff_at) : (long long)handoff_at;
 }
 
@@ -793,7 +803,7 @@ static json_t *status_json(void) {
     json_t *j = json_pack("{s:s,s:s,s:s?,s:s,s:s,s:s,s:s?,s:I,s:I,s:I,s:{s:I,s:I,s:I},s:b}",
                           "version", MINAR_VERSION, "session", cs, "title", sess_title,
                           "cwd", ccwd, "transcript", cp, "driver", drv->name, "model", model,
-                          "ctx", (json_int_t)ctx, "window", (json_int_t)win, "handoff_at", (json_int_t)limit(),
+                          "ctx", (json_int_t)ctx, "window", (json_int_t)cur_win(), "handoff_at", (json_int_t)limit(),
                           "tokens", "input", (json_int_t)(base_in + win_in),
                           "cached", (json_int_t)(base_cached + win_cached),
                           "output", (json_int_t)(base_out + win_out), "in_turn", turn_busy);
@@ -1875,10 +1885,11 @@ static void status(void) {
     if (sess_title) fprintf(stderr, "title %s\n", sess_title);
     fprintf(stderr, "cwd %s\ntranscript %s\ndriver %s model %s pid %d\n",
             ccwd, sess_path, drv->name, model ? model : "(default)", (int)ch.pid);
-    if (handoff_at < 1.0 && !win)
+    long long w = cur_win();
+    if (handoff_at < 1.0 && !w)
         fprintf(stderr, "ctx %lld handoff at %.0f%% window (pending)\n", ctx, handoff_at * 100.0);
     else
-        fprintf(stderr, "ctx %lld handoff at %lld window %lld\n", ctx, limit(), win);
+        fprintf(stderr, "ctx %lld handoff at %lld window %lld\n", ctx, limit(), w);
     fprintf(stderr, "tokens input %lld cached %lld output %lld\n",
             base_in + win_in, base_cached + win_cached, base_out + win_out);
     fflush(stderr);
@@ -1912,7 +1923,8 @@ static void make_prompt(char *b, size_t sz) {
     char c[24], w[24], st[64] = "";
     if (ctx > 0) {
         fmt_tok(c, sizeof c, ctx);
-        fmt_tok(w, sizeof w, win ? win : WIN_FALLBACK);
+        long long cw = cur_win();
+        fmt_tok(w, sizeof w, cw ? cw : WIN_FALLBACK);
         snprintf(st, sizeof st, " %s/%s", c, w);
     }
 #ifdef __OpenBSD__
